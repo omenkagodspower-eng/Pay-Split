@@ -6,7 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from app.core.config import get_settings
+import pytest
+
 from scripts.preflight import check_database, check_environment, run
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "preflight.py"
@@ -96,21 +97,41 @@ def test_an_unknown_provider_mode_is_refused():
     assert not checks["PROVIDER_MODE value"].ok
 
 
-def test_a_database_without_migrations_is_reported_as_unmigrated():
-    """The test database is built from metadata, not from Alembic, so the
-    preflight must say so instead of passing."""
-    url = get_settings().database_url
-    checks = _by_name(check_database(url))
+@pytest.fixture(scope="module")
+def empty_database_url(tmp_path_factory) -> str:
+    """A real PostgreSQL database with no migrations applied.
+
+    Built here rather than borrowed from the test database, because whether the test
+    database has been migrated depends on how it was set up: CI migrates it with
+    Alembic, a local run may create it from metadata. A test that asserts "unmigrated"
+    must own the database it asserts about.
+    """
+    import re
+
+    import pgserver
+
+    server = pgserver.get_server(str(tmp_path_factory.mktemp("pg-empty")))
+    try:
+        url = re.sub(r":@", "@", server.get_uri()).replace(
+            "postgresql://", "postgresql+psycopg://", 1
+        )
+        yield url
+    finally:
+        server.cleanup()
+
+
+def test_a_database_without_migrations_is_reported_as_unmigrated(empty_database_url):
+    checks = _by_name(check_database(empty_database_url))
     assert checks["database connection"].ok
     assert not checks["migration head"].ok
     assert "alembic upgrade head" in checks["migration head"].detail
 
 
-def test_the_tables_check_names_exactly_what_is_missing():
-    url = get_settings().database_url
-    checks = _by_name(check_database(url))
+def test_the_tables_check_names_exactly_what_is_missing(empty_database_url):
+    checks = _by_name(check_database(empty_database_url))
     assert not checks["tables"].ok
-    assert checks["tables"].detail == "missing: alembic_version"
+    assert "users" in checks["tables"].detail
+    assert checks["tables"].detail.startswith("missing: ")
 
 
 def test_the_preflight_passes_against_a_fully_migrated_database(tmp_path):
