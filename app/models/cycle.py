@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.enums import PayCycleStatus, TransferStatus, enum_column
+
+
+class PayCycle(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """One salary period for one user.
+
+    ``(user_id, period_key)`` is unique: that constraint, not application logic,
+    is what makes it impossible to distribute the same salary twice.
+    """
+
+    __tablename__ = "pay_cycles"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    period_key: Mapped[str] = mapped_column(sa.String(20), nullable=False)
+    status: Mapped[PayCycleStatus] = mapped_column(
+        enum_column(PayCycleStatus, "pay_cycle_status", 16),
+        nullable=False,
+        default=PayCycleStatus.PENDING,
+        server_default=PayCycleStatus.PENDING.value,
+    )
+    collection_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("collection_accounts.id")
+    )
+    gross_in_minor: Mapped[int] = mapped_column(
+        sa.BigInteger, nullable=False, default=0, server_default="0"
+    )
+    distributed_minor: Mapped[int] = mapped_column(
+        sa.BigInteger, nullable=False, default=0, server_default="0"
+    )
+    rule_snapshot: Mapped[dict | None] = mapped_column(JSONB)
+    executed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    failure_reason: Mapped[str | None] = mapped_column(sa.String(300))
+
+    __table_args__ = (
+        sa.UniqueConstraint("user_id", "period_key", name="user_period"),
+        sa.CheckConstraint("gross_in_minor >= 0", name="gross_non_negative"),
+        sa.CheckConstraint("distributed_minor >= 0", name="distributed_non_negative"),
+    )
+
+
+class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """An outbound payout to a beneficiary.
+
+    ``provider_reference`` is deterministic per (cycle, rule item) and unique, so a
+    retry can never become a second payment.
+    """
+
+    __tablename__ = "transfers"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    pay_cycle_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("pay_cycles.id", ondelete="SET NULL")
+    )
+    beneficiary_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("beneficiaries.id", ondelete="SET NULL")
+    )
+    amount_minor: Mapped[int] = mapped_column(sa.BigInteger, nullable=False)
+    provider: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="paystack")
+    provider_reference: Mapped[str] = mapped_column(
+        sa.String(64), nullable=False, unique=True, index=True
+    )
+    provider_transfer_code: Mapped[str | None] = mapped_column(sa.String(64))
+    status: Mapped[TransferStatus] = mapped_column(
+        enum_column(TransferStatus, "transfer_status", 16),
+        nullable=False,
+        default=TransferStatus.PENDING,
+        server_default=TransferStatus.PENDING.value,
+    )
+    attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(sa.String(300))
+    ledger_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
+    )
+
+    __table_args__ = (
+        sa.CheckConstraint("amount_minor > 0", name="transfer_amount_positive"),
+        sa.CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        sa.Index("ix_transfers_status_next_attempt", "status", "next_attempt_at"),
+    )

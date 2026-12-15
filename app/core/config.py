@@ -1,0 +1,90 @@
+"""Application configuration.
+
+Every secret is supplied by the environment. The application refuses to start
+without the values it cannot safely invent, so a misconfigured deployment fails
+at boot instead of at the first payment.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
+    )
+
+    app_env: Literal["development", "test", "production"] = "development"
+    app_name: str = "PaySplit API"
+    api_v1_prefix: str = "/api/v1"
+
+    database_url: str = Field(..., description="SQLAlchemy URL for PostgreSQL")
+    db_pool_size: int = 5
+    db_max_overflow: int = 5
+    db_echo: bool = False
+
+    jwt_secret: str = Field(..., min_length=32)
+    jwt_algorithm: str = "HS256"
+    access_token_minutes: int = 15
+    refresh_token_days: int = 30
+    password_reset_minutes: int = 30
+
+    provider_mode: Literal["fake", "live"] = "fake"
+
+    paystack_secret_key: str | None = None
+    paystack_webhook_secret: str | None = None
+    paystack_base_url: str = "https://api.paystack.co"
+
+    dojah_app_id: str | None = None
+    dojah_secret_key: str | None = None
+    dojah_base_url: str = "https://sandbox.dojah.io"
+
+    resend_api_key: str | None = None
+    email_from: str = "PaySplit <no-reply@paysplit.example>"
+
+    internal_job_secret: str | None = None
+
+    cors_origins: list[str] = Field(default_factory=list)
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    def require_live_providers(self) -> None:
+        """Fail fast when live mode is requested without the keys it needs."""
+        if self.provider_mode != "live":
+            return
+        missing = [
+            name
+            for name, value in (
+                ("PAYSTACK_SECRET_KEY", self.paystack_secret_key),
+                ("PAYSTACK_WEBHOOK_SECRET", self.paystack_webhook_secret),
+                ("DOJAH_APP_ID", self.dojah_app_id),
+                ("DOJAH_SECRET_KEY", self.dojah_secret_key),
+                ("RESEND_API_KEY", self.resend_api_key),
+            )
+            if not value
+        ]
+        if missing:
+            raise RuntimeError(
+                "PROVIDER_MODE=live requires: " + ", ".join(missing)
+            )
+        if not self.internal_job_secret:
+            raise RuntimeError("PROVIDER_MODE=live requires INTERNAL_JOB_SECRET")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]

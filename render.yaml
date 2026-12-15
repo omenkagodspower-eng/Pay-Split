@@ -1,0 +1,35 @@
+# Render blueprint. The database lives on Neon (free plan), not on Render,
+# because Render's free Postgres is deleted after 30 days.
+services:
+  - type: web
+    name: paysplit-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false          # paste the Neon pooled connection string
+      - key: JWT_SECRET
+        generateValue: true  # Render generates a strong secret
+      - key: PROVIDER_MODE
+        value: fake          # switch to live once the sandbox keys are in place
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false
+      - key: DOJAH_APP_ID
+        sync: false
+      - key: DOJAH_SECRET_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: INTERNAL_JOB_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false

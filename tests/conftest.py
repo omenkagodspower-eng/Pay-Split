@@ -1,0 +1,195 @@
+"""Test harness.
+
+The suite runs against a real PostgreSQL server (bundled by the ``pgserver``
+wheel), not SQLite, because the schema depends on behaviour SQLite does not have:
+``FOR UPDATE SKIP LOCKED``, strict numeric types and JSONB. Providers are the
+deterministic fakes, so no network access and no sandbox keys are needed.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import uuid
+from collections.abc import Iterator
+
+import pytest
+
+
+def _start_database() -> str:
+    """Use a provided test database (CI) or start a throwaway one (local)."""
+    provided = os.environ.get("PAYSPLIT_TEST_DATABASE_URL")
+    if provided:
+        _start_database.server = None  # type: ignore[attr-defined]
+        return provided
+
+    import pgserver
+
+    pgdata = tempfile.mkdtemp(prefix="paysplit-pg-")
+    server = pgserver.get_server(pgdata)
+    uri = server.get_uri()
+    url = re.sub(r":@", "@", uri).replace("postgresql://", "postgresql+psycopg://", 1)
+    _start_database.server = server  # type: ignore[attr-defined]
+    return url
+
+
+DATABASE_URL = _start_database()
+os.environ.update(
+    {
+        "APP_ENV": "test",
+        "DATABASE_URL": DATABASE_URL,
+        "JWT_SECRET": "test-secret-key-that-is-long-enough-for-validation",
+        "PROVIDER_MODE": "fake",
+        "ACCESS_TOKEN_MINUTES": "15",
+        "REFRESH_TOKEN_DAYS": "30",
+    }
+)
+
+import sqlalchemy as sa  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+from app.db.base import Base  # noqa: E402
+from app.db.session import get_engine, get_session_factory, reset_engine  # noqa: E402
+from app.main import app  # noqa: E402
+from app.providers.registry import (  # noqa: E402
+    get_email_provider,
+    get_payment_provider,
+    reset_providers,
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _schema() -> Iterator[None]:
+    reset_engine()
+    engine = get_engine()
+    Base.metadata.create_all(engine)
+    yield
+    Base.metadata.drop_all(engine)
+    server = getattr(_start_database, "server", None)
+    if server is not None:
+        server.cleanup()
+
+
+TABLE_ORDER = [
+    "audit_log",
+    "outbox_messages",
+    "webhook_events",
+    "jobs",
+    "transfers",
+    "pay_cycles",
+    "split_rule_items",
+    "split_rules",
+    "beneficiaries",
+    "collection_accounts",
+    "ledger_entries",
+    "ledger_transactions",
+    "wallets",
+    "kyc_verifications",
+    "limits_config",
+    "password_reset_tokens",
+    "refresh_tokens",
+    "ledger_accounts",
+    "users",
+]
+
+
+@pytest.fixture(autouse=True)
+def _clean() -> Iterator[None]:
+    reset_providers()
+    engine = get_engine()
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(f"TRUNCATE {', '.join(TABLE_ORDER)} RESTART IDENTITY CASCADE")
+        )
+    yield
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def session() -> Iterator[Session]:
+    factory = get_session_factory()
+    db = factory()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def payment_provider():
+    return get_payment_provider()
+
+
+@pytest.fixture
+def email_provider():
+    return get_email_provider()
+
+
+VALID_PASSWORD = "CorrectHorse1"
+
+
+def register(client: TestClient, email: str | None = None, **overrides) -> dict:
+    payload = {
+        "email": email or f"user-{uuid.uuid4().hex[:8]}@example.com",
+        "password": VALID_PASSWORD,
+        "full_name": "Ada Obi",
+        "phone": "+2348012345678",
+    }
+    payload.update(overrides)
+    response = client.post("/api/v1/auth/register", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def auth_headers(client: TestClient, email: str | None = None) -> dict[str, str]:
+    address = email or f"user-{uuid.uuid4().hex[:8]}@example.com"
+    register(client, address)
+    response = client.post(
+        "/api/v1/auth/login", json={"email": address, "password": VALID_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+@pytest.fixture
+def user_headers(client: TestClient) -> dict[str, str]:
+    return auth_headers(client)
+
+
+@pytest.fixture
+def other_headers(client: TestClient) -> dict[str, str]:
+    return auth_headers(client)
+
+
+@pytest.fixture
+def make_beneficiary(client: TestClient):
+    def _make(headers: dict[str, str], **overrides) -> dict:
+        payload = {
+            "name": "Chidi Okeke",
+            "account_number": f"012345{uuid.uuid4().int % 1000:03d}",
+            "bank_code": "058",
+            "bank_name": "Guaranty Trust Bank",
+        }
+        payload.update(overrides)
+        response = client.post("/api/v1/beneficiaries", json=payload, headers=headers)
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    return _make
+
+
+@pytest.fixture
+def savings_wallet_id(client: TestClient, user_headers: dict[str, str]) -> str:
+    response = client.get("/api/v1/wallets", headers=user_headers)
+    assert response.status_code == 200
+    for wallet in response.json():
+        if wallet["kind"] == "savings":
+            return wallet["id"]
+    raise AssertionError("savings wallet missing")

@@ -1,0 +1,156 @@
+"""Deterministic in-process providers.
+
+These are not mocks bolted onto tests: they implement the same protocols the
+real adapters do, so the services under test exercise the real code paths. The
+payment fake can be told to fail the next N transfers, which is how the retry and
+failure paths are tested - something Paystack's own sandbox cannot do, because
+its test transfers always succeed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import threading
+
+from app.providers.base import (
+    CollectionAccountResult,
+    IdentityCheckResult,
+    Recipient,
+    ResolvedAccount,
+    TransferOutcome,
+    TransferResult,
+)
+
+# Documented sandbox test identifiers (Dojah).
+FAKE_BVN = "22222222222"
+FAKE_NIN = "70123456789"
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+class FakePaymentProvider:
+    name = "fake-paystack"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counter = itertools.count(1)
+        self.fail_next = 0
+        self.transfers: dict[str, TransferResult] = {}
+        self.recipients: dict[str, Recipient] = {}
+
+    def resolve_account(self, account_number: str, bank_code: str) -> ResolvedAccount:
+        if len(account_number) < 6:
+            raise ValueError("account number is too short")
+        if account_number.endswith("0000"):
+            raise ValueError("account number could not be resolved")
+        return ResolvedAccount(
+            account_number=account_number,
+            account_name=f"TEST ACCOUNT {account_number[-4:]}",
+            bank_code=bank_code,
+        )
+
+    def create_transfer_recipient(
+        self, *, name: str, account_number: str, bank_code: str
+    ) -> Recipient:
+        code = f"RCP_{_digest(account_number + bank_code)[:14]}"
+        recipient = Recipient(
+            recipient_code=code, account_number=account_number, bank_code=bank_code
+        )
+        self.recipients[code] = recipient
+        return recipient
+
+    def initiate_transfer(
+        self,
+        *,
+        recipient_code: str,
+        amount_minor: int,
+        reference: str,
+        reason: str,
+    ) -> TransferResult:
+        with self._lock:
+            if reference in self.transfers:
+                return self.transfers[reference]
+            if self.fail_next > 0:
+                self.fail_next -= 1
+                result = TransferResult(
+                    outcome=TransferOutcome.FAILED,
+                    provider_reference=reference,
+                    message="simulated provider failure",
+                )
+            else:
+                result = TransferResult(
+                    outcome=TransferOutcome.SUCCESS,
+                    provider_reference=reference,
+                    provider_transfer_code=f"TRF_{next(self._counter):08d}",
+                    message="simulated success",
+                )
+            self.transfers[reference] = result
+            return result
+
+    def verify_transfer(self, reference: str) -> TransferResult:
+        return self.transfers.get(
+            reference,
+            TransferResult(
+                outcome=TransferOutcome.PENDING, provider_reference=reference
+            ),
+        )
+
+    def create_collection_account(
+        self, *, email: str, full_name: str, phone: str | None
+    ) -> CollectionAccountResult:
+        suffix = int(_digest(email)[:6], 16) % 10000
+        return CollectionAccountResult(
+            account_number=f"99{suffix:08d}",
+            bank_name="Test Bank",
+            account_name=f"PAYSPLIT/{full_name.upper()}",
+            provider_account_id=f"dva_{_digest(email)[:12]}",
+            provider_customer_code=f"CUS_{_digest(email)[12:26]}",
+        )
+
+
+class FakeKycProvider:
+    name = "fake-dojah"
+
+    def verify_bvn(self, bvn: str, *, full_name: str) -> IdentityCheckResult:
+        verified = bvn == FAKE_BVN
+        return IdentityCheckResult(
+            verified=verified,
+            reference=f"bvn_{_digest(bvn)[:16]}",
+            message="verified" if verified else "bvn does not match any record",
+            detail={"last4": bvn[-4:]},
+        )
+
+    def verify_nin(self, nin: str, *, full_name: str) -> IdentityCheckResult:
+        verified = nin == FAKE_NIN
+        return IdentityCheckResult(
+            verified=verified,
+            reference=f"nin_{_digest(nin)[:16]}",
+            message="verified" if verified else "nin does not match any record",
+            detail={"last4": nin[-4:]},
+        )
+
+    def liveness_session(self, *, user_id: str, reference: str) -> dict:
+        return {"reference": reference, "widget_url": f"https://kyc.example/session/{reference}"}
+
+
+class FakeEmailProvider:
+    name = "fake-resend"
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    def send(self, *, to: str, subject: str, html: str, text: str | None = None) -> str:
+        message_id = f"email_{len(self.sent) + 1}"
+        self.sent.append(
+            {"id": message_id, "to": to, "subject": subject, "html": html, "text": text}
+        )
+        return message_id
+
+    def last_to(self, address: str) -> dict | None:
+        for message in reversed(self.sent):
+            if message["to"] == address:
+                return message
+        return None
