@@ -354,7 +354,7 @@ Software Engineer review and CEO approval, in that order, per `docs/GIT-WORKFLOW
 
 ## 10. PR #3: measured results, and exactly what it supersedes
 
-Measured on `fix/late-success-reconciliation` at `e789391`, on real PostgreSQL 16. These
+Measured on `fix/late-success-reconciliation` at `59ddc46`, on real PostgreSQL 16. These
 numbers are **not** `main`'s, and `main` has not moved.
 
 ```
@@ -362,10 +362,10 @@ $ python -m ruff check .
 All checks passed!
 
 $ python -m pytest -q
-193 passed, 0 failed, 0 skipped
+201 passed, 0 failed, 0 skipped
 
 $ python -m pytest tests/test_late_success_reconciliation.py -q
-15 passed
+23 passed
 
 $ python -m pytest --cov=app --cov-report=term -q
 TOTAL   3131   221   93%
@@ -383,7 +383,19 @@ upgrade head: exit=0
 | 6 "`0003_rate_limits` is the head" | **Superseded on that branch** by `0004_reconciliation`, whose downgrade refuses while a case is open |
 | 8.4 "a re-commit assumes the funds are there" | **Superseded.** Nothing re-commits automatically; the assumption is gone |
 | 1 "Postman collection: 43 requests" | 43 on `main`; **45** on the PR #3 branch, regenerated from the live schema with the two reconciliation endpoints |
-| 5 "178 tests" | 178 on `main`; **193** on the PR #3 branch |
+| 5 "178 tests" | 178 on `main`; **201** on the PR #3 branch |
+
+Two further review rounds changed PR #3 after the first version, and this record follows
+them:
+
+* **Concurrency.** The balance check and the posting now hold a row lock on the transfer and
+  then on its collection account, so two decisions cannot both spend the same money. Two of
+  the four concurrency tests were confirmed to fail with the lock removed, which is the only
+  way to know they test the lock rather than the outcome.
+* **Authority.** Reconciliation no longer accepts `X-Internal-Secret`, and no longer takes
+  an operator name from the request. It requires a bearer token from
+  `RECONCILIATION_OPERATORS`, and the audit trail records the identity that token
+  authenticates. The scheduler keeps its secret for running work and is refused here.
 
 What PR #3 does **not** change: no provider has been called, all three providers stay at
 level 2, and no deployment exists. Sections 3, 4 and 7 stand as written.
@@ -399,3 +411,6 @@ level 2, and no deployment exists. Sections 3, 4 and 7 stand as written.
 3. A rollback can be blocked by one parked transfer until somebody resolves it.
 4. `restore_commitment` is refused, never queued: a case whose account cannot cover it
    stays parked until the funds position changes or somebody abandons the case explicitly.
+5. `RECONCILIATION_OPERATORS` is a static list of tokens in the environment. Revoking one
+   means redeploying, and there is no rotation schedule, no expiry and no per-decision
+   second approver. It identifies the operator; it does not implement dual control.
