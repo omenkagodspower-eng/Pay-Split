@@ -35,6 +35,7 @@ def _start_database() -> str:
 
 
 DATABASE_URL = _start_database()
+INTERNAL_JOB_SECRET = "test-internal-job-secret"
 os.environ.update(
     {
         "APP_ENV": "test",
@@ -43,6 +44,7 @@ os.environ.update(
         "PROVIDER_MODE": "fake",
         "ACCESS_TOKEN_MINUTES": "15",
         "REFRESH_TOKEN_DAYS": "30",
+        "INTERNAL_JOB_SECRET": INTERNAL_JOB_SECRET,
     }
 )
 
@@ -193,3 +195,116 @@ def savings_wallet_id(client: TestClient, user_headers: dict[str, str]) -> str:
         if wallet["kind"] == "savings":
             return wallet["id"]
     raise AssertionError("savings wallet missing")
+
+
+# ---------------------------------------------------------------------------
+# Helpers for the payment, webhook and execution flows
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+
+from app.providers.fake import FAKE_BVN, FAKE_NIN, fake_signature  # noqa: E402
+
+
+def signed_paystack_webhook(client: TestClient, payload: dict) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    response = client.post(
+        "/api/v1/webhooks/paystack",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Paystack-Signature": fake_signature(body),
+        },
+    )
+    return {"status_code": response.status_code, "json": response.json()}
+
+
+def signed_dojah_webhook(client: TestClient, payload: dict) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    response = client.post(
+        "/api/v1/webhooks/dojah",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Dojah-Signature": fake_signature(body),
+        },
+    )
+    return {"status_code": response.status_code, "json": response.json()}
+
+
+@pytest.fixture
+def collection_account(client: TestClient, user_headers: dict[str, str]) -> dict:
+    response = client.post("/api/v1/collection-account", headers=user_headers)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def charge_payload(account_number: str, amount_kobo: int, reference: str, **extra) -> dict:
+    """A charge.success event shaped the way Paystack sends it (amount in kobo)."""
+    data = {
+        "id": abs(hash(reference)) % 10**9,
+        "reference": reference,
+        "amount": amount_kobo,
+        "paid_at": "2026-12-15T09:00:00.000Z",
+        "status": "success",
+        "customer": {"email": "ada@example.com", "customer_code": "CUS_test"},
+        "authorization": {"receiver_bank_account_number": account_number},
+        "dedicated_account": {"account_number": account_number},
+    }
+    data.update(extra)
+    return {"event": "charge.success", "data": data}
+
+
+def fund_salary(
+    client: TestClient,
+    account_number: str,
+    amount_kobo: int = 4_000_000,
+    reference: str = "salary-ref-1",
+) -> dict:
+    return signed_paystack_webhook(client, charge_payload(account_number, amount_kobo, reference))
+
+
+@pytest.fixture
+def bvn_user(client: TestClient) -> dict[str, str]:
+    """A user verified to the BVN tier (the minimum that may disburse)."""
+    headers = auth_headers(client)
+    response = client.post(
+        "/api/v1/kyc/verifications/bvn", headers=headers, json={"bvn": FAKE_BVN}
+    )
+    assert response.status_code == 201, response.text
+    return headers
+
+
+@pytest.fixture
+def full_user(client: TestClient) -> dict[str, str]:
+    """A user verified to the full tier: BVN, NIN and liveness."""
+    headers = auth_headers(client)
+    assert (
+        client.post(
+            "/api/v1/kyc/verifications/bvn", headers=headers, json={"bvn": FAKE_BVN}
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/kyc/verifications/nin", headers=headers, json={"nin": FAKE_NIN}
+        ).status_code
+        == 201
+    )
+    session_response = client.post("/api/v1/kyc/verifications/liveness", headers=headers)
+    assert session_response.status_code == 201, session_response.text
+    reference = session_response.json()["reference"]
+    result = signed_dojah_webhook(
+        client,
+        {"event": "kyc.liveness", "data": {"reference": reference, "status": "success"}},
+    )
+    assert result["status_code"] == 200, result
+    return headers
+
+
+def wallet_id_for(client: TestClient, headers: dict[str, str], kind: str = "savings") -> str:
+    """The wallet id belonging to *this* user, not whichever fixture ran first."""
+    for wallet in client.get("/api/v1/wallets", headers=headers).json():
+        if wallet["kind"] == kind:
+            return wallet["id"]
+    raise AssertionError(f"{kind} wallet missing")

@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel
+
+from app.models.enums import PayCycleStatus, TransferStatus
+
+
+class TransferOut(BaseModel):
+    id: str
+    beneficiary_id: str | None
+    amount_minor: int
+    status: TransferStatus
+    provider_reference: str
+    provider_transfer_code: str | None
+    attempts: int
+    last_error: str | None
+    created_at: datetime
+
+
+class PayCycleOut(BaseModel):
+    id: str
+    period_key: str
+    status: PayCycleStatus
+    gross_in_minor: int
+    distributed_minor: int
+    unallocated_minor: int
+    attempts: int
+    failure_reason: str | None
+    executed_at: datetime | None
+    created_at: datetime
+    transfers: list[TransferOut] = []
+
+
+class ReconciliationOut(BaseModel):
+    cycle_id: str
+    gross_minor: int
+    distributed_minor: int
+    collection_balance_minor: int
+    expected_collection_balance_minor: int
+    balanced: bool
+
+
+class TickOut(BaseModel):
+    worker: str
+    cycles_recovered: int
+    jobs_recovered: int
+    cycles_processed: int
+    cycles_failed: int
+    transfers_processed: int
+    emails_sent: int
+    emails_failed: int
+
+
+class WebhookAck(BaseModel):
+    status: str
+    duplicate: bool = False
+    detail: dict | None = None

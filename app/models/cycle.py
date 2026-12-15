@@ -41,6 +41,12 @@ class PayCycle(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     rule_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     executed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Set when a worker claims the cycle, so a crashed worker's claim can be
+    # recognised as stale and recovered instead of blocking the cycle forever.
+    execution_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default="0"
+    )
     failure_reason: Mapped[str | None] = mapped_column(sa.String(300))
 
     __table_args__ = (
@@ -84,6 +90,11 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     next_attempt_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(sa.String(300))
     ledger_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
+    )
+    # Set when a confirmed failure returns the committed funds to the collection
+    # account. Both postings stay in the ledger: the audit trail keeps the attempt.
+    reversal_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
     )
 

@@ -4,6 +4,15 @@ Every external dependency sits behind one of these protocols. The application
 never imports a concrete provider: it asks the registry. That is what lets the
 whole test suite run with no network and no sandbox keys, and what makes the
 integration boundary explicit when the real keys arrive.
+
+Two rules the interfaces enforce by design:
+
+* ``initiate_transfer`` returning is not the same as money arriving. The result
+  says ``success``, ``pending``, ``failed`` or ``unknown``, and only the first is
+  treated as settled.
+* ``unknown`` is not a failure. A timeout means we do not know whether the
+  provider received the instruction, so it is never retried blindly: it is
+  verified first, under the same reference.
 """
 
 from __future__ import annotations
@@ -17,6 +26,9 @@ class TransferOutcome(StrEnum):
     SUCCESS = "success"
     PENDING = "pending"
     FAILED = "failed"
+    # The provider did not give a usable answer (timeout, 5xx, connection reset).
+    # The money may or may not have moved, so this must be verified, never retried.
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -58,6 +70,14 @@ class IdentityCheckResult:
     detail: dict | None = None
 
 
+class ProviderUnavailable(Exception):
+    """The provider could not be reached or did not answer in time."""
+
+
+class ProviderRejected(Exception):
+    """The provider answered and refused the request."""
+
+
 class PaymentProvider(Protocol):
     name: str
 
@@ -82,6 +102,10 @@ class PaymentProvider(Protocol):
         self, *, email: str, full_name: str, phone: str | None
     ) -> CollectionAccountResult: ...
 
+    def verify_webhook(self, raw_body: bytes, signature: str | None) -> bool:
+        """Check a webhook signature against the *raw* request body."""
+        ...
+
 
 class KycProvider(Protocol):
     name: str
@@ -91,6 +115,8 @@ class KycProvider(Protocol):
     def verify_nin(self, nin: str, *, full_name: str) -> IdentityCheckResult: ...
 
     def liveness_session(self, *, user_id: str, reference: str) -> dict: ...
+
+    def verify_webhook(self, raw_body: bytes, signature: str | None) -> bool: ...
 
 
 class EmailProvider(Protocol):

@@ -244,3 +244,27 @@ Target: ≥90% coverage on `services/`, with `split_engine.py` and `ledger.py` a
 6. **Provide sandbox keys** (`PAYSTACK_SECRET_KEY`, `PAYSTACK_WEBHOOK_SECRET`, `DOJAH_APP_ID`, `DOJAH_SECRET_KEY`, `RESEND_API_KEY`) and authorize creation of the Render/Neon accounts, or create them and hand over the keys.
 
 Items 1–3 are reversible and I will proceed on them unless redirected. Items 4–6 block the payment and KYC integration and the deployed deliverable.
+
+
+---
+
+## Delivery status (updated after Hours 16–30)
+
+| Phase | Hours | State |
+|---|---|---|
+| Validation and architecture | 0–4 | Done |
+| Foundation: structure, DB, models, auth, wallets, beneficiaries, rules, ledger | 4–16 | Done, 67 tests |
+| KYC, Paystack adapter, split execution, duplicate protection, scheduler | 16–30 | Done, 144 tests |
+| Hardening, deployment, Postman collection, demo | 30–40 | Next |
+| Buffer and final report | 40–48 | Planned |
+
+Delivered in Hours 16–30: KYC (BVN/NIN/liveness, tier enforcement, attempt history,
+signed webhooks), collection accounts, salary recognition, the full split execution
+engine, transfer retries with verification-before-resend, reversal of failed payouts,
+webhook signature verification with raw-body HMAC, event deduplication, a
+database-backed scheduler with single-flight claims and stale-claim recovery, the
+transactional outbox, and the three provider adapters.
+
+Open items: sandbox keys (Paystack, Dojah, Resend), Render and Neon accounts, and the
+two referenced briefs. No integration is claimed as verified until a real sandbox call
+is observed.

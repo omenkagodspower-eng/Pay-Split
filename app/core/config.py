@@ -49,6 +49,15 @@ class Settings(BaseSettings):
 
     internal_job_secret: str | None = None
 
+    # Payout retry policy. A transfer is retried only after its outcome has been
+    # verified, and always under the same provider reference.
+    transfer_max_attempts: int = 3
+    transfer_retry_backoff_seconds: int = 60
+    # A cycle claimed by a worker that never reported back is recovered after this.
+    job_stale_seconds: int = 300
+    # Salary inflows larger than this are held for manual review instead of split.
+    max_split_amount_minor: int = 50_000_000_00
+
     cors_origins: list[str] = Field(default_factory=list)
 
     @field_validator("cors_origins", mode="before")

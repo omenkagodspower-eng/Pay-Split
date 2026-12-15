@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import KycStatus, KycTier, enum_column
+from app.models.enums import KycCheckType, KycStatus, KycTier, enum_column
 
 
 class KycVerification(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -21,6 +21,9 @@ class KycVerification(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     provider: Mapped[str] = mapped_column(sa.String(32), nullable=False, default="dojah")
     reference_id: Mapped[str] = mapped_column(sa.String(128), nullable=False, unique=True)
+    check_type: Mapped[KycCheckType] = mapped_column(
+        enum_column(KycCheckType, "kyc_check_type", 16), nullable=False
+    )
     bvn_verified: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
     nin_verified: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)
     liveness_verified: Mapped[bool] = mapped_column(sa.Boolean, nullable=False, default=False)

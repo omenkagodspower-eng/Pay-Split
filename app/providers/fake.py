@@ -1,15 +1,19 @@
 """Deterministic in-process providers.
 
-These are not mocks bolted onto tests: they implement the same protocols the
-real adapters do, so the services under test exercise the real code paths. The
-payment fake can be told to fail the next N transfers, which is how the retry and
-failure paths are tested - something Paystack's own sandbox cannot do, because
-its test transfers always succeed.
+These are not mocks bolted onto tests: they implement the same protocols the real
+adapters do, so the services under test exercise the real code paths.
+
+The payment fake can be told how to answer the next calls, which is how the
+failure, retry and uncertain-outcome paths are tested. That is a documented
+limitation of Paystack's sandbox: its test transfers always succeed, so a failed
+or timed-out transfer cannot be produced there. Every failure test in this
+repository is therefore a *simulated* provider failure, and says so.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import itertools
 import threading
 
@@ -26,9 +30,17 @@ from app.providers.base import (
 FAKE_BVN = "22222222222"
 FAKE_NIN = "70123456789"
 
+# Signing secret used by the fakes. Never a real credential.
+FAKE_WEBHOOK_SECRET = b"fake-webhook-secret"
+
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def fake_signature(raw_body: bytes) -> str:
+    """Produce a valid signature for the fakes, as the provider would."""
+    return hmac.new(FAKE_WEBHOOK_SECRET, raw_body, hashlib.sha512).hexdigest()
 
 
 class FakePaymentProvider:
@@ -37,9 +49,16 @@ class FakePaymentProvider:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counter = itertools.count(1)
+        # Fault injection: how the next N calls should answer.
         self.fail_next = 0
+        self.unknown_next = 0
+        self.pending_next = 0
+        self.raise_next = 0
         self.transfers: dict[str, TransferResult] = {}
         self.recipients: dict[str, Recipient] = {}
+        self.initiate_calls: list[dict] = []
+        self.verify_calls: list[str] = []
+        self.collection_calls: list[dict] = []
 
     def resolve_account(self, account_number: str, bank_code: str) -> ResolvedAccount:
         if len(account_number) < 6:
@@ -71,9 +90,37 @@ class FakePaymentProvider:
         reason: str,
     ) -> TransferResult:
         with self._lock:
+            self.initiate_calls.append(
+                {
+                    "recipient_code": recipient_code,
+                    "amount_minor": amount_minor,
+                    "reference": reference,
+                    "reason": reason,
+                }
+            )
+            # A repeated reference returns the first answer, exactly like a real
+            # provider: this is what makes a retry safe.
             if reference in self.transfers:
                 return self.transfers[reference]
-            if self.fail_next > 0:
+            if self.raise_next > 0:
+                self.raise_next -= 1
+                raise TimeoutError("simulated provider timeout")
+            if self.unknown_next > 0:
+                self.unknown_next -= 1
+                result = TransferResult(
+                    outcome=TransferOutcome.UNKNOWN,
+                    provider_reference=reference,
+                    message="simulated uncertain response",
+                )
+            elif self.pending_next > 0:
+                self.pending_next -= 1
+                result = TransferResult(
+                    outcome=TransferOutcome.PENDING,
+                    provider_reference=reference,
+                    provider_transfer_code=f"TRF_{next(self._counter):08d}",
+                    message="simulated pending transfer",
+                )
+            elif self.fail_next > 0:
                 self.fail_next -= 1
                 result = TransferResult(
                     outcome=TransferOutcome.FAILED,
@@ -90,17 +137,34 @@ class FakePaymentProvider:
             self.transfers[reference] = result
             return result
 
-    def verify_transfer(self, reference: str) -> TransferResult:
-        return self.transfers.get(
-            reference,
-            TransferResult(
-                outcome=TransferOutcome.PENDING, provider_reference=reference
-            ),
+    def settle(self, reference: str, outcome: TransferOutcome) -> None:
+        """Move a pending transfer to its final state, as a webhook would."""
+        self.transfers[reference] = TransferResult(
+            outcome=outcome,
+            provider_reference=reference,
+            provider_transfer_code=f"TRF_{_digest(reference)[:8]}",
+            message=f"simulated {outcome.value}",
         )
+
+    def verify_transfer(self, reference: str) -> TransferResult:
+        with self._lock:
+            self.verify_calls.append(reference)
+            if self.raise_next > 0:
+                self.raise_next -= 1
+                raise TimeoutError("simulated provider timeout")
+            return self.transfers.get(
+                reference,
+                TransferResult(
+                    outcome=TransferOutcome.PENDING, provider_reference=reference
+                ),
+            )
 
     def create_collection_account(
         self, *, email: str, full_name: str, phone: str | None
     ) -> CollectionAccountResult:
+        self.collection_calls.append(
+            {"email": email, "full_name": full_name, "phone": phone}
+        )
         suffix = int(_digest(email)[:6], 16) % 10000
         return CollectionAccountResult(
             account_number=f"99{suffix:08d}",
@@ -109,6 +173,12 @@ class FakePaymentProvider:
             provider_account_id=f"dva_{_digest(email)[:12]}",
             provider_customer_code=f"CUS_{_digest(email)[12:26]}",
         )
+
+    def verify_webhook(self, raw_body: bytes, signature: str | None) -> bool:
+        if not signature:
+            return False
+        expected = fake_signature(raw_body)
+        return hmac.compare_digest(expected, signature)
 
 
 class FakeKycProvider:
@@ -135,14 +205,23 @@ class FakeKycProvider:
     def liveness_session(self, *, user_id: str, reference: str) -> dict:
         return {"reference": reference, "widget_url": f"https://kyc.example/session/{reference}"}
 
+    def verify_webhook(self, raw_body: bytes, signature: str | None) -> bool:
+        if not signature:
+            return False
+        return hmac.compare_digest(fake_signature(raw_body), signature)
+
 
 class FakeEmailProvider:
     name = "fake-resend"
 
     def __init__(self) -> None:
         self.sent: list[dict] = []
+        self.fail_next = 0
 
     def send(self, *, to: str, subject: str, html: str, text: str | None = None) -> str:
+        if self.fail_next > 0:
+            self.fail_next -= 1
+            raise RuntimeError("simulated email failure")
         message_id = f"email_{len(self.sent) + 1}"
         self.sent.append(
             {"id": message_id, "to": to, "subject": subject, "html": html, "text": text}

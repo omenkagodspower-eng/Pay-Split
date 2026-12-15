@@ -19,6 +19,12 @@ class KycStatus(StrEnum):
     FAILED = "failed"
 
 
+class KycCheckType(StrEnum):
+    BVN = "bvn"
+    NIN = "nin"
+    LIVENESS = "liveness"
+
+
 class KycTier(StrEnum):
     NONE = "none"
     BVN = "bvn"

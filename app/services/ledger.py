@@ -195,3 +195,29 @@ def assert_wallet_balance(session: Session, wallet: Wallet) -> None:
             cached=wallet.balance_minor,
             derived=derived,
         )
+
+
+def total_balance(session: Session) -> int:
+    """Sum of every account balance. Must always be zero: entries are balanced."""
+    stmt = sa.select(
+        sa.func.coalesce(
+            sa.func.sum(
+                sa.case(
+                    (
+                        LedgerEntry.direction == EntryDirection.CREDIT,
+                        LedgerEntry.amount_minor,
+                    ),
+                    else_=-LedgerEntry.amount_minor,
+                )
+            ),
+            0,
+        )
+    )
+    return int(session.scalar(stmt) or 0)
+
+
+def assert_book_balanced(session: Session) -> None:
+    """Whole-book invariant: the ledger sums to zero across all accounts."""
+    total = total_balance(session)
+    if total != 0:
+        raise ValidationError("ledger does not balance", total=total)

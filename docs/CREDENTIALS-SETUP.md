@@ -18,9 +18,12 @@ commit, an issue, a chat message or the README.
    go-live approval is needed for sandbox work.
 3. Open **Settings → API Keys & Webhooks**. Copy the **Test Secret Key**
    (`sk_test_…`) into `PAYSTACK_SECRET_KEY`.
-4. On the same page, generate a **webhook signing secret** and copy it into
-   `PAYSTACK_WEBHOOK_SECRET` (it starts with `whsec_`). Set the webhook URL to
+4. Set the webhook URL to
    `https://<your-service>.onrender.com/api/v1/webhooks/paystack`.
+   Paystack signs webhooks with **HMAC-SHA512 of the raw body keyed by your secret
+   key**, so `PAYSTACK_SECRET_KEY` alone is enough. `PAYSTACK_WEBHOOK_SECRET` exists
+   only for accounts that use a separate signing secret; leave it blank otherwise.
+   (There is no `whsec_` value in Paystack, unlike Stripe.)
 5. Open **Settings → Transfer approvals** and untick **Confirm transfers before
    sending**. Automated payouts cannot work while transfer OTP is required.
 6. Nothing else is needed for sandbox testing: dedicated virtual accounts are
@@ -40,8 +43,12 @@ Notes
 2. Open **Developers → Configuration**. Copy the **App ID** into `DOJAH_APP_ID` and
    the **Secret Key** into `DOJAH_SECRET_KEY`.
 3. Base URL stays `https://sandbox.dojah.io`.
-4. Optionally subscribe a webhook to the `kyc_widget` service pointing at
+4. Subscribe a webhook pointing at
    `https://<your-service>.onrender.com/api/v1/webhooks/dojah`.
+   The adapter reads the signature from the `X-Dojah-Signature` header and verifies
+   HMAC-SHA512 with the secret key. **Confirm the header name in the dashboard**: if
+   Dojah uses a different one, the liveness callback will be rejected with 401 until
+   the adapter is updated. This is not verified yet.
 
 Sandbox test values (documented by Dojah):
 
@@ -86,8 +93,12 @@ in the `Authorization` header. Prefixing it with `Bearer` returns `401`.
 ## 6. Scheduler and keep-warm
 
 `POST /internal/jobs/tick` requires the `X-Internal-Secret` header equal to
-`INTERNAL_JOB_SECRET`. A GitHub Actions scheduled workflow calling it every 10
+`INTERNAL_JOB_SECRET`. A GitHub Actions scheduled workflow calling it every 5–10
 minutes both runs due pay cycles and keeps the free instance awake.
+
+The tick is not the only way work happens: any caller holding the secret can drive
+one, and a missed tick is caught up by the next because everything is selected from
+database state. Keep-warm is a convenience, not the guarantee.
 
 ---
 

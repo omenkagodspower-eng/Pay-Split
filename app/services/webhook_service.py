@@ -1,0 +1,295 @@
+"""Provider webhooks.
+
+Three properties matter more than speed here:
+
+* **The signature is checked against the raw bytes.** Re-serialising a parsed body
+  changes the bytes and breaks the digest, so the endpoint hands over exactly what
+  arrived.
+* **An event is stored once.** ``provider_event_id`` is unique, so a retried
+  delivery is recognised and acknowledged without running the work again.
+* **An event never moves money twice.** Even if storage and processing were
+  bypassed, the pay cycle's ``(user_id, period_key)`` constraint and the transfer
+  reference make a second distribution impossible.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.errors import ValidationError
+from app.models.collection import CollectionAccount
+from app.models.enums import WebhookStatus
+from app.models.ops import WebhookEvent
+from app.providers.base import TransferOutcome
+from app.services import (
+    collection_service,
+    execution_service,
+    kyc_service,
+    transfer_service,
+)
+
+PAYSTACK = "paystack"
+DOJAH = "dojah"
+
+SUPPORTED_PAYSTACK_EVENTS = {
+    "charge.success",
+    "transfer.success",
+    "transfer.failed",
+    "transfer.reversed",
+}
+
+
+@dataclass
+class WebhookResult:
+    status: WebhookStatus
+    duplicate: bool
+    event_id: uuid.UUID | None
+    detail: dict
+
+
+def _event_key(event_type: str, data: dict) -> str:
+    identifier = data.get("id") or data.get("reference") or data.get("event_id")
+    if identifier is None:
+        raise ValidationError("webhook payload has no event identifier")
+    return f"{event_type}:{identifier}"[:128]
+
+
+def store_event(
+    session: Session,
+    *,
+    provider: str,
+    event_type: str,
+    payload: dict,
+    signature_verified: bool,
+) -> tuple[WebhookEvent, bool]:
+    """Insert the event once. Returns (event, created)."""
+    data = payload.get("data") or {}
+    key = _event_key(event_type, data)
+    existing = session.scalar(
+        sa.select(WebhookEvent).where(WebhookEvent.provider_event_id == key)
+    )
+    if existing is not None:
+        return existing, False
+
+    event = WebhookEvent(
+        provider=provider,
+        provider_event_id=key,
+        event_type=event_type,
+        signature_verified=signature_verified,
+        status=WebhookStatus.RECEIVED,
+        payload=payload,
+    )
+    try:
+        with session.begin_nested():
+            session.add(event)
+            session.flush()
+    except IntegrityError:
+        # Lost the race with a concurrent delivery of the same event.
+        existing = session.scalar(
+            sa.select(WebhookEvent).where(WebhookEvent.provider_event_id == key)
+        )
+        assert existing is not None
+        return existing, False
+    return event, True
+
+
+def _parse_paid_at(value: str | None) -> datetime:
+    if not value:
+        return datetime.now(UTC)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.now(UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _resolve_collection_account(session: Session, data: dict) -> CollectionAccount | None:
+    """Find the user's dedicated account from the shapes Paystack sends."""
+    candidates = []
+    dedicated = data.get("dedicated_account") or {}
+    if dedicated.get("account_number"):
+        candidates.append(("account", str(dedicated["account_number"])))
+    authorization = data.get("authorization") or {}
+    if authorization.get("receiver_bank_account_number"):
+        candidates.append(("account", str(authorization["receiver_bank_account_number"])))
+    if authorization.get("sender_bank_account_number"):
+        candidates.append(("account", str(authorization["sender_bank_account_number"])))
+    customer = data.get("customer") or {}
+    if customer.get("customer_code"):
+        candidates.append(("customer", str(customer["customer_code"])))
+
+    for kind, value in candidates:
+        account = (
+            collection_service.find_by_account_number(session, value)
+            if kind == "account"
+            else collection_service.find_by_customer_code(session, value)
+        )
+        if account is not None:
+            return account
+    return None
+
+
+def handle_paystack(session: Session, payload: dict) -> WebhookResult:
+    event_type = str(payload.get("event") or "")
+    data = payload.get("data") or {}
+
+    if event_type not in SUPPORTED_PAYSTACK_EVENTS:
+        return WebhookResult(
+            status=WebhookStatus.IGNORED,
+            duplicate=False,
+            event_id=None,
+            detail={"reason": f"unsupported event type: {event_type}"},
+        )
+
+    event, created = store_event(
+        session,
+        provider=PAYSTACK,
+        event_type=event_type,
+        payload=payload,
+        signature_verified=True,
+    )
+    if not created:
+        return WebhookResult(
+            status=WebhookStatus.IGNORED,
+            duplicate=True,
+            event_id=event.id,
+            detail={"reason": "event already processed", "event": event.provider_event_id},
+        )
+
+    try:
+        if event_type == "charge.success":
+            detail = _handle_charge(session, data)
+        else:
+            detail = _handle_transfer(session, event_type, data)
+    except Exception as exc:
+        event.status = WebhookStatus.FAILED
+        event.error = str(exc)[:300]
+        session.flush()
+        return WebhookResult(
+            status=WebhookStatus.FAILED, duplicate=False, event_id=event.id, detail={}
+        )
+
+    event.status = (
+        WebhookStatus.PROCESSED if detail.get("processed") else WebhookStatus.IGNORED
+    )
+    event.processed_at = datetime.now(UTC)
+    session.flush()
+    return WebhookResult(
+        status=event.status, duplicate=False, event_id=event.id, detail=detail
+    )
+
+
+def _handle_charge(session: Session, data: dict) -> dict:
+    """A salary landed in a collection account."""
+    account = _resolve_collection_account(session, data)
+    if account is None:
+        return {"processed": False, "reason": "no collection account matches this payment"}
+
+    raw_amount = data.get("amount")
+    if raw_amount is None:
+        raise ValidationError("charge event has no amount")
+    # Paystack reports the amount in kobo (the subunit), which is the ledger's unit.
+    amount_minor = int(raw_amount)
+    if amount_minor <= 0:
+        return {"processed": False, "reason": "amount is not positive"}
+
+    reference = str(data.get("reference") or data.get("id"))
+    inflow = collection_service.record_inflow(
+        session,
+        account=account,
+        amount_minor=amount_minor,
+        provider_reference=reference,
+        paid_at=_parse_paid_at(data.get("paid_at")),
+    )
+    if not inflow.created:
+        return {
+            "processed": False,
+            "reason": "this salary period has already been recorded",
+            "cycle_id": str(inflow.cycle.id),
+        }
+
+    # Commit the inflow before attempting the split: the money is in, whatever
+    # happens next. Execution then runs in its own transaction, and if it fails
+    # the cycle stays pending for the scheduler.
+    cycle_id = inflow.cycle.id
+    session.commit()
+
+    report = execution_service.execute_cycle(session, cycle_id)
+    session.commit()
+    return {
+        "processed": True,
+        "cycle_id": str(cycle_id),
+        "status": report.status.value,
+        "distributed_minor": report.distributed_minor,
+    }
+
+
+def _handle_transfer(session: Session, event_type: str, data: dict) -> dict:
+    reference = data.get("reference")
+    if not reference:
+        return {"processed": False, "reason": "transfer event has no reference"}
+    outcome = {
+        "transfer.success": TransferOutcome.SUCCESS,
+        "transfer.failed": TransferOutcome.FAILED,
+        "transfer.reversed": TransferOutcome.FAILED,
+    }[event_type]
+    try:
+        transfer = transfer_service.settle_by_reference(
+            session, str(reference), outcome, message=event_type
+        )
+    except Exception:
+        return {"processed": False, "reason": "no matching transfer"}
+
+    if transfer.pay_cycle_id is not None:
+        cycle = execution_service.claim_cycle(session, transfer.pay_cycle_id)
+        if cycle[0] is not None:
+            execution_service.refresh_cycle_status(session, cycle[0])
+    return {"processed": True, "transfer_id": str(transfer.id), "status": transfer.status.value}
+
+
+def handle_dojah(session: Session, payload: dict) -> WebhookResult:
+    """Liveness results. The outcome is only accepted from a signed callback."""
+    data = payload.get("data") or {}
+    event_type = str(payload.get("event") or "liveness")
+    event, created = store_event(
+        session,
+        provider=DOJAH,
+        event_type=event_type,
+        payload=payload,
+        signature_verified=True,
+    )
+    if not created:
+        return WebhookResult(
+            status=WebhookStatus.IGNORED,
+            duplicate=True,
+            event_id=event.id,
+            detail={"reason": "event already processed"},
+        )
+
+    reference = data.get("reference")
+    if not reference:
+        event.status = WebhookStatus.IGNORED
+        event.error = "no reference"
+        session.flush()
+        return WebhookResult(WebhookStatus.IGNORED, False, event.id, {"reason": "no reference"})
+
+    status = str(data.get("status") or data.get("result") or "").lower()
+    passed = status in {"success", "passed", "verified", "true", "completed"}
+    attempt = kyc_service.complete_liveness(
+        session, str(reference), passed=passed, reason=status or None
+    )
+    event.status = WebhookStatus.PROCESSED
+    event.processed_at = datetime.now(UTC)
+    session.flush()
+    return WebhookResult(
+        WebhookStatus.PROCESSED,
+        False,
+        event.id,
+        {"processed": True, "verified": attempt.liveness_verified},
+    )
