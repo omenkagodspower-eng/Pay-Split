@@ -81,7 +81,7 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     provider_transfer_code: Mapped[str | None] = mapped_column(sa.String(64))
     status: Mapped[TransferStatus] = mapped_column(
-        enum_column(TransferStatus, "transfer_status", 16),
+        enum_column(TransferStatus, "transfer_status", 32),
         nullable=False,
         default=TransferStatus.PENDING,
         server_default=TransferStatus.PENDING.value,
@@ -92,6 +92,13 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ledger_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
     )
+    # A late success is only booked once the funds position is verified. When it
+    # cannot be, the transfer lands here and records why, with both ledger
+    # references, so nothing is guessed and nothing is paid twice.
+    reconciliation_attempts: Mapped[int] = mapped_column(
+        sa.Integer(), nullable=False, default=0, server_default="0"
+    )
+    reconciliation_detail: Mapped[dict | None] = mapped_column(JSONB)
     # Set when a confirmed failure returns the committed funds to the collection
     # account. Both postings stay in the ledger: the audit trail keeps the attempt.
     reversal_transaction_id: Mapped[uuid.UUID | None] = mapped_column(

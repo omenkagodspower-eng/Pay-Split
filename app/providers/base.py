@@ -98,6 +98,15 @@ class PaymentProvider(Protocol):
 
     def verify_transfer(self, reference: str) -> TransferResult: ...
 
+    def available_balance(self) -> int | None:
+        """Cash the provider actually holds, in minor units.
+
+        ``None`` means the balance could not be established, which is different
+        from zero: a caller must not treat an unknown balance as funded, and must
+        not treat it as empty either. Used before any commitment is restored.
+        """
+        ...
+
     def create_collection_account(
         self, *, email: str, full_name: str, phone: str | None
     ) -> CollectionAccountResult: ...

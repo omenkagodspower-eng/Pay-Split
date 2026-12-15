@@ -20,6 +20,7 @@ import threading
 from app.providers.base import (
     CollectionAccountResult,
     IdentityCheckResult,
+    ProviderUnavailable,
     Recipient,
     ResolvedAccount,
     TransferOutcome,
@@ -59,6 +60,13 @@ class FakePaymentProvider:
         self.initiate_calls: list[dict] = []
         self.verify_calls: list[str] = []
         self.collection_calls: list[dict] = []
+        self.balance_calls = 0
+        # What the provider reports it holds, in minor units. Set to ``None`` to
+        # model a balance that cannot be established, or ``raise_balance`` to
+        # model the balance endpoint being unavailable. This is a configured
+        # observation, not a simulated cash ledger: the fake does not move money.
+        self.balance_minor: int | None = 100_000_000
+        self.raise_balance = 0
 
     def resolve_account(self, account_number: str, bank_code: str) -> ResolvedAccount:
         if len(account_number) < 6:
@@ -158,6 +166,13 @@ class FakePaymentProvider:
                     outcome=TransferOutcome.PENDING, provider_reference=reference
                 ),
             )
+
+    def available_balance(self) -> int | None:
+        self.balance_calls += 1
+        if self.raise_balance > 0:
+            self.raise_balance -= 1
+            raise ProviderUnavailable("simulated balance endpoint outage")
+        return self.balance_minor
 
     def create_collection_account(
         self, *, email: str, full_name: str, phone: str | None

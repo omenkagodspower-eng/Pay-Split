@@ -19,6 +19,13 @@ statements, and only the second one is worth anything before a launch.
 | Dojah | BVN, NIN, liveness | **2** | `tests/test_provider_adapters.py`, `tests/test_kyc.py` |
 | Resend | Transactional email | **2** | `tests/test_provider_adapters.py`, `tests/test_scheduler.py` (outbox delivery and failure) |
 
+The Paystack adapter gained `available_balance()` (a `GET /balance` call) so a late
+success can be booked only against cash the provider confirms it holds. That method is
+written to the documented response shape and **has never been called**, so it is level 1
+in practice: implemented, not exercised. When the balance is unreadable the transfer is
+parked as `reconciliation_required`, which is the same path an outage takes, so the
+unverified method cannot cause a wrong posting, only a parked one.
+
 **No level 3 or 4 claim is made for any provider.** No request has been sent to
 Paystack, Dojah or Resend from this repository, because no sandbox key exists here and
 creating one requires the owner's identity and business details.

@@ -20,6 +20,12 @@ is backed by a test that fails if the behaviour regresses.
 | I10 | An unverified user is never paid out | limits checked before the first posting | `test_unverified_user_salary_is_not_disbursed` |
 | I11 | `pending` is never reported as paid | cycle status requires every transfer to settle | `test_pending_is_never_treated_as_paid` |
 
+**I12. A commitment is restored only against a verified funds position.** A payout the
+provider says succeeded after the funds were returned is booked only when the ledger can
+cover it and the provider confirms the cash. Otherwise the transfer is parked as
+`reconciliation_required` with the evidence attached, and no automatic process may move
+money from that state. Tests: `tests/test_late_success_reconciliation.py`.
+
 ## The two questions this review was asked to answer
 
 ### Can a reversal happen more than once?
@@ -65,6 +71,28 @@ the collection account said otherwise, and the beneficiary received nothing.
 conflict is written to the audit log with both transaction ids. Test:
 `test_a_success_after_a_reversal_restores_the_commitment`.
 
+**The funds check (added after review).** Restoring the commitment is a debit of the
+collection account, so it is only truthful if the money is really there. Before posting,
+`restore_late_commitment` establishes the position from two sources:
+
+1. the collection account balance, from the ledger;
+2. the cash the provider reports holding, from `available_balance()`.
+
+If the ledger cannot cover the amount, or the provider cannot report a balance, or the
+provider holds less than the ledger would claim after the debit, **nothing is posted**.
+The transfer moves to `reconciliation_required` instead, and records the reason, the
+amount, both balances, the provider reference and transfer code, the commitment and
+reversal transaction ids, and the conflicting event. An unknown balance is never read as
+funded.
+
+A parked transfer is inert: `dispatch` returns immediately, `due_transfers` excludes it,
+and `distributed_minor` still counts the funds as held, so the collection balance stays
+honest. Resolution is retried on a backoff towards an hourly ceiling, and re-checking
+cannot pay anyone because it never sends a provider instruction. Tests:
+`tests/test_late_success_reconciliation.py` (13 cases, including an unreadable balance, a
+balance-endpoint outage, an underfunded collection account, a provider holding one kobo
+less than the ledger would claim, and two late successes posting one commitment).
+
 ### F2. Concurrent duplicates raised an error instead of resolving (fixed)
 
 **Was:** two deliveries of the same salary, or two writers using the same idempotency
@@ -100,10 +128,12 @@ These are known, deliberate and stated rather than hidden:
    a definitive answer, the transfer keeps being verified on a backoff. It is never
    written off automatically, because writing it off could pay twice. A human must
    reconcile it. This is the safe failure direction, not a resolved state.
-2. **A re-commit assumes the funds are still in the collection account.** If they were
-   already distributed elsewhere, the collection balance can go negative. That is the
-   honest signal that manual reconciliation is needed; the ledger still balances
-   overall (I2).
+2. **A late success is booked only against a verified funds position.** This is no longer
+   an assumption: an underfunded collection account or an unreadable provider balance
+   parks the transfer in `reconciliation_required` rather than overdrawing. What remains
+   open is that a parked transfer needs a person to clear it once the retries are
+   exhausted, and that the provider balance is merchant-wide rather than per collection
+   account, so it is an upper bound rather than an exact match.
 3. **`distributed_minor` is derived from a reference prefix** (`wallet:<cycle>:…`). It
    is correct and tested, but it couples the calculation to the reference format.
 4. **No automatic reconciliation job against the provider** for transfers older than a

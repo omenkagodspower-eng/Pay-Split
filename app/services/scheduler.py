@@ -129,6 +129,7 @@ def run_tick(session: Session, *, worker_id: str | None = None, limit: int = 50)
         "cycles_processed": 0,
         "cycles_failed": 0,
         "transfers_processed": 0,
+        "transfers_reconciled": 0,
         "emails_sent": 0,
         "emails_failed": 0,
     }
@@ -170,6 +171,30 @@ def run_tick(session: Session, *, worker_id: str | None = None, limit: int = 50)
         _finish(job, status="completed")
         summary["transfers_processed"] += 1
 
+    for transfer in transfer_service.due_reconciliations(session, limit=limit):
+        job = claim_job(
+            session,
+            name="reconcile-transfer",
+            run_key=(
+                f"reconcile-transfer:{transfer.id}:{transfer.reconciliation_attempts}"
+            ),
+            worker_id=worker,
+        )
+        if job is None:
+            continue
+        try:
+            restored = transfer_service.restore_late_commitment(session, transfer)
+        except Exception as exc:
+            _finish(job, status="failed", error=str(exc))
+            continue
+        _finish(job, status="completed")
+        if restored:
+            summary["transfers_reconciled"] += 1
+            if transfer.pay_cycle_id is not None:
+                cycle = execution_service.claim_cycle(session, transfer.pay_cycle_id)
+                if cycle[0] is not None:
+                    execution_service.refresh_cycle_status(session, cycle[0])
+
     outbox = notification_service.flush_outbox(session)
     summary["emails_sent"] = outbox["sent"]
     summary["emails_failed"] = outbox["failed"]
@@ -185,6 +210,14 @@ def due_counts(session: Session) -> dict:
                 sa.select(sa.func.count())
                 .select_from(PayCycle)
                 .where(PayCycle.status == PayCycleStatus.PENDING)
+            )
+            or 0
+        ),
+        "transfers_needing_reconciliation": int(
+            session.scalar(
+                sa.select(sa.func.count())
+                .select_from(Transfer)
+                .where(Transfer.status == TransferStatus.RECONCILIATION_REQUIRED)
             )
             or 0
         ),

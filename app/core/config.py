@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # verified, and always under the same provider reference.
     transfer_max_attempts: int = 3
     transfer_retry_backoff_seconds: int = 60
+    # A late success is parked until its funds position can be verified. Checking
+    # again is free and cannot pay anyone, so it retries far longer than a send
+    # does, backing off to an hourly ceiling before a human takes over.
+    reconciliation_max_attempts: int = 24
+    reconciliation_max_backoff_seconds: int = 3600
     # A cycle claimed by a worker that never reported back is recovered after this.
     job_stale_seconds: int = 300
     # Salary inflows larger than this are held for manual review instead of split.

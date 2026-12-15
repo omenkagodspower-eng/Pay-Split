@@ -354,14 +354,22 @@ def refresh_cycle_status(session: Session, cycle: PayCycle) -> PayCycleStatus:
         for t in transfers
         if t.status in (TransferStatus.PENDING, TransferStatus.PROCESSING)
     ]
+    needs_review = [
+        t for t in transfers if t.status is TransferStatus.RECONCILIATION_REQUIRED
+    ]
     if len(succeeded) == len(transfers):
         cycle.status = PayCycleStatus.COMPLETED
         cycle.failure_reason = None
-    elif succeeded or open_:
+    elif succeeded or open_ or needs_review:
         cycle.status = PayCycleStatus.PARTIAL
-        cycle.failure_reason = (
-            f"{len(failed)} transfer(s) could not be completed" if failed else "payouts in progress"
-        )
+        if needs_review:
+            cycle.failure_reason = (
+                f"{len(needs_review)} payout(s) need reconciliation"
+            )
+        elif failed:
+            cycle.failure_reason = f"{len(failed)} transfer(s) could not be completed"
+        else:
+            cycle.failure_reason = "payouts in progress"
     else:
         cycle.status = PayCycleStatus.FAILED
         cycle.failure_reason = f"{len(failed)} transfer(s) could not be completed"
