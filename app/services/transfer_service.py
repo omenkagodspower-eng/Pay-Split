@@ -599,8 +599,15 @@ def dispatch(
     # attempt returned them on failure; taking them back happens under the same
     # account lock the execution path uses, and if the money is no longer there the
     # attempt is not sent at all rather than sent unreserved.
+    re_reserved = transfer.reversal_transaction_id is not None
     if not _reserve_for_retry(session, transfer, cycle):
         return transfer
+    if re_reserved:
+        # Release the account lock before the network call. A provider that takes
+        # seconds would otherwise block this account's webhooks, including the
+        # reversal for this very transfer. The funds are committed, so nothing can
+        # spend them while the call is in flight.
+        session.commit()
 
     try:
         result = provider.initiate_transfer(

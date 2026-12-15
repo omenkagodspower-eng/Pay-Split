@@ -23,6 +23,7 @@ from app.models.enums import (
     LedgerAccountKind,
     PayCycleStatus,
     TransactionKind,
+    TransferStatus,
 )
 from app.models.ops import AuditLog
 from app.providers.base import TransferOutcome
@@ -447,3 +448,101 @@ def test_a_retry_that_can_be_funded_reserves_again_and_is_audited(
     ).all()
     assert commits == [1]
     ledger.assert_book_balanced(session)
+
+
+# --------------------------------------------------------------------------
+# No database lock is held across a provider call
+# --------------------------------------------------------------------------
+
+
+class _LockProbe:
+    """Reports whether the account row is locked while a provider call is running.
+
+    The fake provider is wrapped so that, at the moment a transfer is initiated, a
+    separate connection tries to take the account row with ``NOWAIT``. If that
+    succeeds the lock is free, which is the requirement: a network call must never
+    be made while holding it, or the reversal webhook for the same account queues
+    behind it.
+    """
+
+    def __init__(self, inner, account_ledger_id):
+        self.inner = inner
+        self.account_ledger_id = account_ledger_id
+        self.lock_free: list[bool] = []
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def initiate_transfer(self, **kwargs):
+        probe = get_session_factory()()
+        try:
+            probe.execute(
+                sa.text(
+                    "SELECT id FROM ledger_accounts WHERE id = :id FOR UPDATE NOWAIT"
+                ),
+                {"id": self.account_ledger_id},
+            )
+            self.lock_free.append(True)
+        except sa.exc.OperationalError:
+            self.lock_free.append(False)
+        finally:
+            probe.rollback()
+            probe.close()
+        return self.inner.initiate_transfer(**kwargs)
+
+
+def test_no_account_lock_is_held_while_the_provider_is_called(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The reservation is committed before the network call, not after it."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+
+    from app.models.collection import CollectionAccount
+
+    stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
+    cycle = _pending_cycle(session, stored, 1_000_000, period="2026-12-01T09:00:00")
+    probe = _LockProbe(payment_provider, str(stored.ledger_account_id))
+
+    report = execution_service.execute_cycle(session, cycle, provider=probe)
+
+    assert report.status is PayCycleStatus.COMPLETED, report.failure_reason
+    assert probe.lock_free == [True], "the account lock was held across the provider call"
+
+
+def test_no_account_lock_is_held_while_a_retry_is_sent(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A retry re-takes the funds under the lock, then lets go before sending."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    payment_provider.fail_next = 1
+    fund_salary(client, account["account_number"], amount_kobo=2_000_000, reference="probe-1")
+
+    session.expire_all()
+    transfer = session.scalar(sa.select(Transfer))
+    assert transfer is not None
+    assert transfer.reversal_transaction_id is not None
+    # The provider has no record of the reference, so a resend is safe and allowed.
+    payment_provider.transfers.pop(transfer.provider_reference, None)
+
+    from app.models.collection import CollectionAccount
+
+    stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
+    probe = _LockProbe(payment_provider, str(stored.ledger_account_id))
+
+    transfer_service.dispatch(session, transfer, provider=probe)
+
+    assert probe.lock_free == [True], "the account lock was held across the retry's send"
+    session.expire_all()
+    assert session.scalar(sa.select(Transfer)).status is TransferStatus.SUCCESS
