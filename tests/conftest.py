@@ -8,6 +8,7 @@ deterministic fakes, so no network access and no sandbox keys are needed.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import tempfile
@@ -45,6 +46,7 @@ os.environ.update(
         "ACCESS_TOKEN_MINUTES": "15",
         "REFRESH_TOKEN_DAYS": "30",
         "INTERNAL_JOB_SECRET": INTERNAL_JOB_SECRET,
+        "RATE_LIMIT_ENABLED": "false",
     }
 )
 
@@ -93,8 +95,17 @@ TABLE_ORDER = [
     "password_reset_tokens",
     "refresh_tokens",
     "ledger_accounts",
+    "rate_limit_counters",
     "users",
 ]
+
+
+# pgserver logs from an atexit hook after pytest has closed its capture stream.
+# That emit failure prints a traceback that reads like a test failure, so emit
+# errors are silenced for the harness. This affects the test process only.
+logging.raiseExceptions = False
+logging.getLogger("pgserver").setLevel(logging.CRITICAL)
+logging.getLogger("pgserver.postgres_server").setLevel(logging.CRITICAL)
 
 
 @pytest.fixture(autouse=True)

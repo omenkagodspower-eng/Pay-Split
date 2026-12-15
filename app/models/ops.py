@@ -92,3 +92,19 @@ class AuditLog(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         sa.Index("ix_audit_log_actor_created", "actor_user_id", "created_at"),
     )
+
+
+class RateLimitCounter(Base):
+    """Fixed-window counter for rate limiting.
+
+    Deliberately in the database rather than in memory: a restart, a redeploy or a
+    second worker must not reset a brute-force attempt back to zero.
+    """
+
+    __tablename__ = "rate_limit_counters"
+
+    key: Mapped[str] = mapped_column(sa.String(160), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), primary_key=True
+    )
+    count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")

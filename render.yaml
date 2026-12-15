@@ -6,7 +6,7 @@ services:
     runtime: docker
     plan: free
     region: frankfurt
-    healthCheckPath: /health
+    healthCheckPath: /health/ready
     autoDeploy: true
     envVars:
       - key: APP_ENV
@@ -33,3 +33,7 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         sync: false
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO

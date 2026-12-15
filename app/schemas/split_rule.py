@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.enums import SplitRuleMode, SplitTargetType
 from app.schemas.common import ORMModel
@@ -28,6 +28,30 @@ class RuleItemIn(BaseModel):
 
 
 class RuleCreate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "name": "Monthly salary split",
+                    "mode": "percentage",
+                    "activate": True,
+                    "items": [
+                        {
+                            "target_type": "beneficiary",
+                            "target_id": "3f8a1c4e-2b6d-4f7a-9c1e-8d5b2a7f6e10",
+                            "percentage": "60.00",
+                        },
+                        {
+                            "target_type": "wallet",
+                            "target_id": "7c2e9b1d-4a3f-4e8c-b5d6-1f0a3c7e9b24",
+                            "percentage": "40.00",
+                        },
+                    ],
+                }
+            ]
+        }
+    )
+
     name: str = Field(min_length=2, max_length=120, examples=["Monthly salary split"])
     mode: SplitRuleMode
     priority: int = Field(default=0, ge=0)

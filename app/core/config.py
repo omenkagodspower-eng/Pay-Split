@@ -58,6 +58,18 @@ class Settings(BaseSettings):
     # Salary inflows larger than this are held for manual review instead of split.
     max_split_amount_minor: int = 50_000_000_00
 
+    # Rate limiting. Disabled in the test environment so a suite that logs in
+    # repeatedly does not trip over its own guard; the limiter is tested directly.
+    rate_limit_enabled: bool = True
+    rate_limit_login_per_window: int = 10
+    rate_limit_login_email_per_window: int = 5
+    rate_limit_register_per_window: int = 10
+    rate_limit_password_reset_per_window: int = 5
+    rate_limit_kyc_per_window: int = 20
+    rate_limit_window_seconds: int = 900
+
+    log_level: str = "INFO"
+
     cors_origins: list[str] = Field(default_factory=list)
 
     @field_validator("cors_origins", mode="before")

@@ -20,7 +20,61 @@ from app.services import webhook_service
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 
-@router.post("/paystack", include_in_schema=True)
+@router.post(
+    "/paystack",
+    include_in_schema=True,
+    summary="Paystack callback",
+    description=(
+        "Signed with HMAC-SHA512 of the exact request body, keyed with the secret key "
+        "and sent in `X-Paystack-Signature`. Amounts in the payload are kobo. "
+        "Handled events: `charge.success` (a salary arrived), `transfer.success`, "
+        "`transfer.failed`, `transfer.reversed`. A replayed delivery is acknowledged "
+        "with `duplicate: true` and not processed again."
+    ),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object"},
+                    "examples": {
+                        "salary_arrived": {
+                            "summary": "charge.success: a salary landed",
+                            "value": {
+                                "event": "charge.success",
+                                "data": {
+                                    "id": 302961,
+                                    "reference": "salary-dec-2026",
+                                    "amount": 45000000,
+                                    "paid_at": "2026-12-15T09:00:00.000Z",
+                                    "customer": {
+                                        "email": "ada@example.com",
+                                        "customer_code": "CUS_x1",
+                                    },
+                                    "authorization": {
+                                        "receiver_bank_account_number": "9912345678"
+                                    },
+                                    "dedicated_account": {"account_number": "9912345678"},
+                                },
+                            },
+                        },
+                        "transfer_failed": {
+                            "summary": "transfer.failed: a payout was returned",
+                            "value": {
+                                "event": "transfer.failed",
+                                "data": {
+                                    "id": 77120,
+                                    "reference": "pst_9f2c1e4a5b6d7c8e9f0a1b2c3d4e5f60",
+                                    "status": "failed",
+                                },
+                            },
+                        },
+                    },
+                }
+            },
+        }
+    },
+)
 async def paystack_webhook(
     request: Request,
     x_paystack_signature: str | None = Header(default=None, alias="X-Paystack-Signature"),
@@ -50,7 +104,38 @@ async def paystack_webhook(
     }
 
 
-@router.post("/dojah", include_in_schema=True)
+@router.post(
+    "/dojah",
+    include_in_schema=True,
+    summary="Dojah callback",
+    description=(
+        "Liveness results. Verified with HMAC-SHA512 of the raw body and the secret "
+        "key, in `X-Dojah-Signature`. The header name is an assumption: confirm it in "
+        "the Dojah dashboard before relying on liveness in production."
+    ),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object"},
+                    "examples": {
+                        "liveness_passed": {
+                            "summary": "A liveness session passed",
+                            "value": {
+                                "event": "kyc.liveness",
+                                "data": {
+                                    "reference": "liveness_9c1e8d5b2a7f6e10",
+                                    "status": "success",
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    },
+)
 async def dojah_webhook(
     request: Request,
     authorization: str | None = Header(default=None, alias="X-Dojah-Signature"),

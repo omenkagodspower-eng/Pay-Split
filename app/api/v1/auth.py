@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import client_ip, get_current_user
+from app.api.deps import client_ip, get_current_user, limit_by_ip
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.auth import (
@@ -17,13 +18,16 @@ from app.schemas.auth import (
     UserOut,
 )
 from app.schemas.common import MessageResponse
-from app.services import audit, auth_service
+from app.services import audit, auth_service, rate_limit
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post(
-    "/register", response_model=UserOut, status_code=status.HTTP_201_CREATED
+    "/register",
+    response_model=UserOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_by_ip("register", limit_setting="rate_limit_register_per_window"))],
 )
 def register(payload: RegisterRequest, session: Session = Depends(get_db)) -> User:
     user = auth_service.register_user(
@@ -40,10 +44,20 @@ def register(payload: RegisterRequest, session: Session = Depends(get_db)) -> Us
     return user
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[Depends(limit_by_ip("login", limit_setting="rate_limit_login_per_window"))],
+)
 def login(
     payload: LoginRequest, request: Request, session: Session = Depends(get_db)
 ) -> TokenResponse:
+    # Throttled per account as well as per address: a distributed attempt on one
+    # account should not succeed by spreading itself across many addresses.
+    rate_limit.enforce(
+        key=f"login:email:{payload.email.strip().lower()}",
+        limit=get_settings().rate_limit_login_email_per_window,
+    )
     user = auth_service.authenticate(
         session, email=payload.email, password=payload.password
     )
@@ -83,7 +97,13 @@ def logout(payload: LogoutRequest, session: Session = Depends(get_db)) -> Messag
     return MessageResponse(message="signed out")
 
 
-@router.post("/password-reset/request", response_model=MessageResponse)
+@router.post(
+    "/password-reset/request",
+    response_model=MessageResponse,
+    dependencies=[
+        Depends(limit_by_ip("reset", limit_setting="rate_limit_password_reset_per_window"))
+    ],
+)
 def request_password_reset(
     payload: PasswordResetRequest, session: Session = Depends(get_db)
 ) -> MessageResponse:

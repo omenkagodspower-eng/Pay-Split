@@ -1,0 +1,45 @@
+name: scheduler
+
+# Drives the internal tick. Two jobs: keep the free Render instance warm and run
+# any due pay cycles / transfer retries. The tick is idempotent and safe to run
+# concurrently, so a duplicate or late run is harmless.
+#
+# Secrets required (Settings -> Secrets and variables -> Actions):
+#   PAYSPLIT_BASE_URL   e.g. https://paysplit-api.onrender.com
+#   INTERNAL_JOB_SECRET the same value configured on the service
+#
+# Nothing here prints either value: the header is built from the environment and
+# the response body is the only thing logged.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: scheduler-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run one scheduler tick
+        env:
+          BASE_URL: ${{ secrets.PAYSPLIT_BASE_URL }}
+          INTERNAL_JOB_SECRET: ${{ secrets.INTERNAL_JOB_SECRET }}
+        run: |
+          set -eu
+          if [ -z "${BASE_URL:-}" ] || [ -z "${INTERNAL_JOB_SECRET:-}" ]; then
+            echo "PAYSPLIT_BASE_URL or INTERNAL_JOB_SECRET is not configured; skipping."
+            exit 0
+          fi
+          # --retry covers a cold free-tier instance waking up (up to ~60s).
+          curl --silent --show-error --fail \
+            --retry 4 --retry-delay 15 --retry-connrefused \
+            --max-time 120 \
+            -X POST "${BASE_URL}/api/v1/internal/jobs/tick" \
+            -H "X-Internal-Secret: ${INTERNAL_JOB_SECRET}" \
+            -H "Content-Type: application/json"
+          echo

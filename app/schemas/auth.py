@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app.models.enums import KycStatus, KycTier, UserStatus
 from app.schemas.common import ORMModel
@@ -17,15 +17,33 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [{"email": "ada@example.com", "password": "CorrectHorse1"}]
+        }
+    )
+
     email: EmailStr
     password: str = Field(min_length=1, max_length=200)
 
 
 class RefreshRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [{"refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.refresh"}]
+        }
+    )
+
     refresh_token: str = Field(min_length=10)
 
 
 class LogoutRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [{"refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.refresh"}]
+        }
+    )
+
     refresh_token: str = Field(min_length=10)
 
 
@@ -37,10 +55,18 @@ class TokenResponse(BaseModel):
 
 
 class PasswordResetRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"examples": [{"email": "ada@example.com"}]})
+
     email: EmailStr
 
 
 class PasswordResetConfirm(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [{"token": "reset-token-from-email", "new_password": "NewCorrectHorse2"}]
+        }
+    )
+
     token: str = Field(min_length=10)
     new_password: str = Field(min_length=10, max_length=200)
 

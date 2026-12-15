@@ -31,7 +31,7 @@ from app.models.enums import (
 )
 from app.providers.base import PaymentProvider, TransferOutcome, TransferResult
 from app.providers.registry import get_payment_provider
-from app.services import ledger
+from app.services import audit, ledger
 
 # Namespace for deterministic provider references.
 TRANSFER_NAMESPACE = uuid.UUID("6f0d1f2e-0f3a-4c1e-9f3e-1b2c3d4e5f60")
@@ -146,6 +146,60 @@ def _reverse_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -
     session.flush()
 
 
+def _recommit(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
+    """Restore a commitment that a reversal had returned.
+
+    This is what a success arriving after a failure means: the provider is the
+    authority on whether money moved, so the ledger follows the provider. The
+    reversal is left in place and a new transaction is posted, because editing
+    history would hide that the money once came back.
+
+    Without this the transfer would read ``success`` while the funds sat in the
+    collection account: the beneficiary unpaid, and nothing left to retry.
+    """
+    suspense = ledger.get_or_create_system_account(
+        session, ledger.SUSPENSE_CODE, LedgerAccountKind.SUSPENSE
+    )
+    previous_reversal = transfer.reversal_transaction_id
+    transaction = ledger.post_transaction(
+        session,
+        kind=TransactionKind.SPLIT_DISBURSEMENT,
+        reference=f"recommit:{transfer.provider_reference}"[:80],
+        idempotency_key=f"recommit:{transfer.provider_reference}"[:120],
+        description="payout confirmed after the funds were returned",
+        postings=[
+            ledger.Posting(
+                account_id=_collection_account_id(session, cycle),
+                direction=EntryDirection.DEBIT,
+                amount_minor=transfer.amount_minor,
+                memo="payout confirmed late",
+            ),
+            ledger.Posting(
+                account_id=suspense.id,
+                direction=EntryDirection.CREDIT,
+                amount_minor=transfer.amount_minor,
+                memo="external payout",
+            ),
+        ],
+    )
+    transfer.ledger_transaction_id = transaction.id
+    transfer.reversal_transaction_id = None
+    session.flush()
+    audit.record_audit(
+        session,
+        action="transfer.reversal_conflict",
+        entity_type="transfer",
+        actor_user_id=transfer.user_id,
+        entity_id=transfer.id,
+        detail={
+            "resolution": "success after reversal, commitment restored",
+            "reversal_transaction_id": str(previous_reversal),
+            "recommit_transaction_id": str(transaction.id),
+            "amount_minor": transfer.amount_minor,
+        },
+    )
+
+
 def apply_result(
     session: Session,
     transfer: Transfer,
@@ -161,7 +215,9 @@ def apply_result(
         transfer.provider_transfer_code = result.provider_transfer_code
 
     if result.outcome is TransferOutcome.SUCCESS:
-        if transfer.ledger_transaction_id is None:
+        if transfer.reversal_transaction_id is not None:
+            _recommit(session, transfer, cycle)
+        elif transfer.ledger_transaction_id is None:
             _post_commitment(session, transfer, cycle)
         transfer.status = TransferStatus.SUCCESS
         transfer.next_attempt_at = None

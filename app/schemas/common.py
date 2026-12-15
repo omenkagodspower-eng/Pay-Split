@@ -24,3 +24,4 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     provider_mode: str
+    database: str | None = None

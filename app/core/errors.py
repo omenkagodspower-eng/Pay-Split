@@ -50,6 +50,11 @@ class RateLimited(DomainError):
     status_code = 429
     code = "rate_limited"
 
+    @property
+    def headers(self) -> dict[str, str] | None:
+        retry_after = self.details.get("retry_after_seconds")
+        return {"Retry-After": str(retry_after)} if retry_after else None
+
 
 class ProviderError(DomainError):
     status_code = 502

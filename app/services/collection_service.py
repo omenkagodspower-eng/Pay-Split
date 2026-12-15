@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import Conflict, ProviderError
@@ -161,8 +162,22 @@ def record_inflow(
         collection_account_id=account.id,
         gross_in_minor=amount_minor,
     )
-    session.add(cycle)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(cycle)
+            session.flush()
+    except IntegrityError:
+        # Two deliveries of the same salary raced. The constraint decides, and the
+        # loser reports the winner's cycle instead of opening a second one.
+        existing = session.scalar(
+            sa.select(PayCycle).where(
+                PayCycle.user_id == account.user_id,
+                PayCycle.period_key == period_key,
+            )
+        )
+        if existing is None:  # pragma: no cover - only reachable on a real conflict
+            raise
+        return InflowResult(cycle=existing, created=False)
 
     ledger.post_transaction(
         session,

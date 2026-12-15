@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, limit_by_user
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.kyc import (
@@ -48,7 +48,10 @@ def kyc_status(
 
 
 @router.post(
-    "/verifications/bvn", response_model=KycAttemptOut, status_code=status.HTTP_201_CREATED
+    "/verifications/bvn",
+    response_model=KycAttemptOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_by_user("kyc", limit_setting="rate_limit_kyc_per_window"))],
 )
 def verify_bvn(
     payload: BvnRequest,
@@ -64,7 +67,10 @@ def verify_bvn(
 
 
 @router.post(
-    "/verifications/nin", response_model=KycAttemptOut, status_code=status.HTTP_201_CREATED
+    "/verifications/nin",
+    response_model=KycAttemptOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_by_user("kyc", limit_setting="rate_limit_kyc_per_window"))],
 )
 def verify_nin(
     payload: NinRequest,
@@ -78,6 +84,7 @@ def verify_nin(
     "/verifications/liveness",
     response_model=LivenessSessionOut,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_by_user("kyc", limit_setting="rate_limit_kyc_per_window"))],
 )
 def start_liveness(
     user: User = Depends(get_current_user), session: Session = Depends(get_db)

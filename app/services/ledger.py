@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass
 
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import Conflict, ValidationError
@@ -122,8 +123,23 @@ def post_transaction(
         external_ref=external_ref,
         posted_at=sa.func.now() if status is TransactionStatus.POSTED else None,
     )
-    session.add(transaction)
-    session.flush()
+    try:
+        # A savepoint, so a concurrent writer that wins the unique constraint does
+        # not poison this transaction: the duplicate is simply returned.
+        with session.begin_nested():
+            session.add(transaction)
+            session.flush()
+    except IntegrityError:
+        if not idempotency_key:
+            raise
+        existing = session.scalar(
+            sa.select(LedgerTransaction).where(
+                LedgerTransaction.idempotency_key == idempotency_key
+            )
+        )
+        if existing is None:
+            raise
+        return existing
 
     for posting in postings:
         session.add(

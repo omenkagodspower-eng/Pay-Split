@@ -25,10 +25,26 @@ This repository is the backend API only, built for separate web and mobile clien
 | Webhooks: signature verification, dedupe | Implemented, tested |
 | Scheduler: DB-backed claims, concurrency, recovery | Implemented, tested |
 | Notifications (transactional outbox + email) | Implemented, tested (fake provider) |
+| Rate limiting, error contract, log redaction | Implemented, tested |
 | Paystack / Dojah / Resend adapters | Written and unit-tested against a mock transport; **never run against a real sandbox** (no keys exist here) |
+| OpenAPI, Postman collection, demo script | Complete, generated from the live schema |
+| Deployment to Render + Neon | Configured and documented; **not deployed** (no accounts) |
 
-**144 tests, 92% statement coverage, ruff clean, run against real PostgreSQL.**
-Two migrations (`0001_initial`, `0002_execution`) apply cleanly and roll back.
+**178 tests, 93% statement coverage, ruff clean, run against real PostgreSQL.**
+Three migrations (`0001_initial`, `0002_execution`, `0003_rate_limits`) apply cleanly
+and roll back.
+
+### Where to read next
+
+| Document | Contents |
+|---|---|
+| `docs/FINANCIAL-REVIEW.md` | Ledger invariants, defects found, residual risks |
+| `docs/SECURITY-REVIEW.md` | Findings, fixes, and what was already correct |
+| `docs/PROVIDER-STATUS.md` | The four levels of integration, and where each provider stands |
+| `docs/DEPLOYMENT.md` | Render + Neon steps, restart recovery, troubleshooting |
+| `docs/DEMO.md` | The 3–5 minute walkthrough and the questions it invites |
+| `docs/CREDENTIALS-SETUP.md` | Exactly how to create the sandbox keys and accounts |
+| `docs/STATUS-hours-30-40.md` | Checkpoint 4 report |
 
 ### What is not verified
 
@@ -243,9 +259,26 @@ NINs are never stored, only the last four digits and a keyed hash.
 | POST | `/api/v1/webhooks/dojah` | Liveness results |
 | POST | `/api/v1/internal/jobs/tick` | One scheduler pass (shared secret) |
 | GET | `/api/v1/internal/jobs/status` | What a tick would pick up |
+| GET | `/health` | Liveness |
+| GET | `/health/ready` | Readiness: process up and database reachable |
 
 Webhook signatures are checked against the **raw request body** with HMAC-SHA512.
 An unsigned or altered body is rejected with 401 and is not stored.
+
+Every error, including input validation, uses one shape:
+
+```json
+{"code": "validation_error", "message": "request validation failed",
+ "details": {"errors": [{"field": "email", "message": "value is not a valid email address"}]}}
+```
+
+Every response carries `X-Request-Id`, and an unexpected error returns that id instead
+of a stack trace.
+
+Sensitive routes are rate limited (fixed window, counters in the database so a restart
+does not reset them): login per address and per account, registration per address,
+password reset per address, and KYC checks per user because each one is a paid provider
+call.
 
 ### Example
 
@@ -285,6 +318,27 @@ curl -s -X POST $BASE/api/v1/webhooks/paystack \
 
 ---
 
+## Postman and demo
+
+| Artefact | Path |
+|---|---|
+| Postman collection (43 requests, 11 folders) | `postman/PaySplit.postman_collection.json` |
+| Postman environment | `postman/PaySplit.postman_environment.json` |
+| Regenerate the collection | `python scripts/build_postman.py` |
+| End-to-end demo | `./scripts/demo.sh` (see `docs/DEMO.md`) |
+
+The collection is **generated from the live OpenAPI schema**, so it cannot drift from
+the API: every operation appears with the same parameters and a body built from the same
+examples the documentation shows. Logging in stores the access token in a collection
+variable; creating a wallet, beneficiary, rule or collection account stores its id for
+the next request.
+
+The demo script runs the whole product against a local server in `PROVIDER_MODE=fake`,
+signing the Paystack and Dojah callbacks itself. It proves the flow works end to end and
+proves nothing about the real providers.
+
+---
+
 ## Database
 
 `alembic upgrade head` creates 19 tables.
@@ -297,10 +351,11 @@ curl -s -X POST $BASE/api/v1/webhooks/paystack \
 | `beneficiaries` | Payout destinations |
 | `split_rules`, `split_rule_items` | Distribution rules |
 | `collection_accounts`, `pay_cycles`, `transfers` | Salary in, salary out |
-| `webhook_events`, `jobs`, `outbox_messages`, `audit_log` | Operations |
+| `webhook_events`, `jobs`, `outbox_messages`, `audit_log`, `rate_limit_counters` | Operations |
 
 Migrations: `0001_initial` (schema), `0002_execution` (KYC check type, cycle execution
-bookkeeping, transfer reversal link). Both are additive and reversible.
+bookkeeping, transfer reversal link), `0003_rate_limits` (counters). All are additive
+and reversible.
 
 ---
 

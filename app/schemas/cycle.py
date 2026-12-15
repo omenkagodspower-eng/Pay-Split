@@ -51,6 +51,7 @@ class TickOut(BaseModel):
     transfers_processed: int
     emails_sent: int
     emails_failed: int
+    rate_limit_rows_purged: int = 0
 
 
 class WebhookAck(BaseModel):

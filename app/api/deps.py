@@ -8,11 +8,13 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AuthenticationError, KycRequired, PermissionDenied
 from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.enums import KycTier, UserStatus
 from app.models.user import User
+from app.services import rate_limit
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -57,5 +59,32 @@ def require_kyc(min_tier: KycTier):
                 current_tier=user.kyc_tier.value,
             )
         return user
+
+    return _dependency
+
+
+def limit_by_ip(scope: str, *, limit_setting: str):
+    """Dependency factory: throttle a route by caller address.
+
+    The limit is read from settings at request time, so a deployment can change it
+    without a code change and the test suite can switch it off.
+    """
+
+    def _dependency(request: Request) -> None:
+        limit = int(getattr(get_settings(), limit_setting))
+        rate_limit.enforce(
+            key=f"{scope}:ip:{client_ip(request) or 'unknown'}",
+            limit=limit,
+        )
+
+    return _dependency
+
+
+def limit_by_user(scope: str, *, limit_setting: str):
+    """Dependency factory: throttle a route per authenticated user."""
+
+    def _dependency(user: User = Depends(get_current_user)) -> None:
+        limit = int(getattr(get_settings(), limit_setting))
+        rate_limit.enforce(key=f"{scope}:user:{user.id}", limit=limit)
 
     return _dependency

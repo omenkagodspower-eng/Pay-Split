@@ -32,7 +32,12 @@ from app.core.config import get_settings
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import PayCycleStatus, TransferStatus
 from app.models.ops import Job
-from app.services import execution_service, notification_service, transfer_service
+from app.services import (
+    execution_service,
+    notification_service,
+    rate_limit,
+    transfer_service,
+)
 
 JOB_TICK = "tick"
 
@@ -168,6 +173,7 @@ def run_tick(session: Session, *, worker_id: str | None = None, limit: int = 50)
     outbox = notification_service.flush_outbox(session)
     summary["emails_sent"] = outbox["sent"]
     summary["emails_failed"] = outbox["failed"]
+    summary["rate_limit_rows_purged"] = rate_limit.purge_older_than(session)
     return summary
 
 
