@@ -356,7 +356,7 @@ Software Engineer review and CEO approval, in that order, per `docs/GIT-WORKFLOW
 
 ## 10. PR #3: measured results, and exactly what it supersedes
 
-Measured on `fix/late-success-reconciliation` at `b5f0bb7`, on real PostgreSQL 16. These
+Measured on `fix/late-success-reconciliation` at `435d463`, on real PostgreSQL 16. These
 numbers are **not** `main`'s, and `main` has not moved.
 
 ```
@@ -364,16 +364,16 @@ $ python -m ruff check .
 All checks passed!
 
 $ python -m pytest -q
-206 passed, 0 failed, 0 skipped
+208 passed, 0 failed, 0 skipped
 
 $ python -m pytest tests/test_late_success_reconciliation.py -q
 23 passed
 
 $ python -m pytest tests/test_money_concurrency.py -q
-5 passed
+7 passed
 
 $ python -m pytest --cov=app --cov-report=term -q
-TOTAL   3193   226   93%
+TOTAL   3196   226   93%
 
 $ alembic upgrade head && alembic downgrade -1 && alembic upgrade head
 upgrade head: exit=0
@@ -388,7 +388,7 @@ upgrade head: exit=0
 | 6 "`0003_rate_limits` is the head" | **Superseded on that branch** by `0004_reconciliation`, whose downgrade refuses while a case is open |
 | 8.4 "a re-commit assumes the funds are there" | **Superseded.** Nothing re-commits automatically; the assumption is gone |
 | 1 "Postman collection: 43 requests" | 43 on `main`; **45** on the PR #3 branch, regenerated from the live schema with the two reconciliation endpoints |
-| 5 "178 tests" | 178 on `main`; **206** on the PR #3 branch |
+| 5 "178 tests" | 178 on `main`; **208** on the PR #3 branch |
 
 Four review rounds changed PR #3 after the first version, and this record follows them:
 
@@ -408,9 +408,12 @@ Four review rounds changed PR #3 after the first version, and this record follow
   the balance, and the payout commitment is a reservation posted under that lock *before* the
   provider call, with the call made after the commit. A retry re-takes the funds it returned
   and refuses to send when the account no longer covers them. This is a second, separate
-  group of tests: `tests/test_money_concurrency.py`, five cases, distinct from the four
+  group of tests: `tests/test_money_concurrency.py`, seven cases, distinct from the four
   reconciliation-versus-reconciliation cases above. Removing the execution lock fails three
-  of the five; removing the retry reservation fails the other two.
+  of them, removing the retry reservation fails two more, and sending while still holding the
+  lock fails a probe that takes the account row with `FOR UPDATE NOWAIT` during the provider
+  call. The lock is released before every network call, by commit, so a webhook reversal is
+  never queued behind a payout in flight.
 
 The two groups are deliberately separate, because they prove different things: the
 reconciliation cases prove two *decisions* serialise, the money-movement cases prove
