@@ -323,8 +323,9 @@ curl -s -X POST $BASE/api/v1/webhooks/paystack \
 
 `main` is protected: every change arrives as a Pull Request from a task branch and is
 merged only after Lead Software Engineer review and CEO approval. The author of a PR does
-not merge it. See `docs/GIT-WORKFLOW.md`, and complete
-`.github/pull_request_template.md` for every PR.
+not merge it, and developers never bypass branch protection. Only the CEO may use the
+administrator bypass for an authorized final merge, after both approvals. See
+`docs/GIT-WORKFLOW.md`, and complete `.github/pull_request_template.md` for every PR.
 
 ---
 

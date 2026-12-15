@@ -83,9 +83,53 @@ check to get one green.
 ## Branch protection on `main`
 
 Configured as: a pull request is required, the CI check must pass, force-pushes and
-deletions are blocked, and the conversation must be resolved. Administrators may bypass
-so that the CEO can merge after approval; the protection is there to make the process the
-default, not to lock the owner out of their own repository.
+deletions are blocked, and the conversation must be resolved.
+
+### Bypassing protection is forbidden for developers
+
+**Developers must never bypass branch protection.** Not to fix a typo, not to unblock a
+broken build, not because a deadline is close, and not because the change looks trivial.
+A developer who finds `main` blocking them has one correct route: open a branch and a PR.
+If protection itself seems wrong, raise it with the Lead Software Engineer; do not push
+through it.
+
+This applies to anyone with write access, whatever their local Git configuration allows.
+The fact that a command succeeds is not permission to run it.
+
+### The one exception, and who may use it
+
+Only the **CEO** may use the administrator bypass, and only for an authorized final merge
+when it is genuinely necessary. "Necessary" means the normal path cannot complete, not
+that the normal path is slower than bypassing it.
+
+The order is fixed and cannot be reordered:
+
+1. The author implements on a branch and opens the PR.
+2. The author reports the PR to the Lead Software Engineer.
+3. The **Lead Software Engineer reviews the implementation** and requests changes or
+   approves it.
+4. The **CEO gives final merge approval**.
+5. Only after both of those, and only if required, the CEO may use the administrator
+   bypass to complete the merge.
+
+Lead Software Engineer review and CEO approval come **before** any bypass. A bypass is
+never a way to skip a review, to merge unreviewed work, or to resolve a disagreement. If
+either approval is missing, the bypass must not be used.
+
+### The one-approval requirement needs a second collaborator
+
+GitHub does not allow anyone to approve their own Pull Request, including a repository
+administrator. With a single owner account, the "1 approving review" requirement therefore
+cannot be satisfied through the normal path: the PR author is the only person who could
+click approve, and GitHub refuses.
+
+That requires a **second authorized collaborator**: an account with write access that did
+not author the PR and can submit the approving review. Once that collaborator exists, the
+requirement works as intended and no bypass is needed.
+
+Until it exists, the documented fallback is the CEO's administrator bypass, used only
+after the Lead Software Engineer's review and the CEO's approval, as set out above. The
+absence of a second collaborator is a reason to add one, not a standing licence to bypass.
 
 ## Financial changes get a higher bar
 
