@@ -78,7 +78,9 @@ report another customer's cash as this customer's headroom.
   detection, the provider reference and transfer code, the commitment and reversal
   transaction ids, the conflicting event, and the time.
 * Resolution is an explicit, audited decision through
-  `POST /api/v1/internal/reconciliations/{id}`, guarded by the existing internal secret.
+  `POST /api/v1/internal/reconciliations/{id}`, guarded by an operator bearer token from
+  `RECONCILIATION_OPERATORS`. It is not the scheduler's `X-Internal-Secret`, and the operator
+  identity is the one that token authenticates, never a name in the body.
   `restore_commitment` posts the recommit and is refused (409) when the transfer's **own**
   collection account cannot cover it; `leave_unresolved` records the review and posts
   nothing. Both are idempotent and both keep the original evidence.
@@ -354,7 +356,7 @@ Software Engineer review and CEO approval, in that order, per `docs/GIT-WORKFLOW
 
 ## 10. PR #3: measured results, and exactly what it supersedes
 
-Measured on `fix/late-success-reconciliation` at `59ddc46`, on real PostgreSQL 16. These
+Measured on `fix/late-success-reconciliation` at `b5f0bb7`, on real PostgreSQL 16. These
 numbers are **not** `main`'s, and `main` has not moved.
 
 ```
@@ -362,13 +364,16 @@ $ python -m ruff check .
 All checks passed!
 
 $ python -m pytest -q
-201 passed, 0 failed, 0 skipped
+206 passed, 0 failed, 0 skipped
 
 $ python -m pytest tests/test_late_success_reconciliation.py -q
 23 passed
 
+$ python -m pytest tests/test_money_concurrency.py -q
+5 passed
+
 $ python -m pytest --cov=app --cov-report=term -q
-TOTAL   3131   221   93%
+TOTAL   3193   226   93%
 
 $ alembic upgrade head && alembic downgrade -1 && alembic upgrade head
 upgrade head: exit=0
@@ -383,19 +388,33 @@ upgrade head: exit=0
 | 6 "`0003_rate_limits` is the head" | **Superseded on that branch** by `0004_reconciliation`, whose downgrade refuses while a case is open |
 | 8.4 "a re-commit assumes the funds are there" | **Superseded.** Nothing re-commits automatically; the assumption is gone |
 | 1 "Postman collection: 43 requests" | 43 on `main`; **45** on the PR #3 branch, regenerated from the live schema with the two reconciliation endpoints |
-| 5 "178 tests" | 178 on `main`; **201** on the PR #3 branch |
+| 5 "178 tests" | 178 on `main`; **206** on the PR #3 branch |
 
-Two further review rounds changed PR #3 after the first version, and this record follows
-them:
+Four review rounds changed PR #3 after the first version, and this record follows them:
 
-* **Concurrency.** The balance check and the posting now hold a row lock on the transfer and
-  then on its collection account, so two decisions cannot both spend the same money. Two of
-  the four concurrency tests were confirmed to fail with the lock removed, which is the only
-  way to know they test the lock rather than the outcome.
+* **Concurrency, decisions only.** The first lock covered reconciliation alone: the balance
+  check and the posting hold a row lock on the transfer and then on its collection account,
+  so two decisions cannot both spend the same money. Two of the four
+  reconciliation-versus-reconciliation tests were confirmed to fail with the lock removed,
+  which is the only way to know they test the lock rather than the outcome.
 * **Authority.** Reconciliation no longer accepts `X-Internal-Secret`, and no longer takes
   an operator name from the request. It requires a bearer token from
   `RECONCILIATION_OPERATORS`, and the audit trail records the identity that token
   authenticates. The scheduler keeps its secret for running work and is refused here.
+  Neither internal endpoint is a user route.
+* **Concurrency, every money-out path.** The lock above was too narrow: ordinary split
+  execution still checked and moved collection funds without it, so a split and a decision
+  could compete. Every debit of a collection account now takes the same lock, before it reads
+  the balance, and the payout commitment is a reservation posted under that lock *before* the
+  provider call, with the call made after the commit. A retry re-takes the funds it returned
+  and refuses to send when the account no longer covers them. This is a second, separate
+  group of tests: `tests/test_money_concurrency.py`, five cases, distinct from the four
+  reconciliation-versus-reconciliation cases above. Removing the execution lock fails three
+  of the five; removing the retry reservation fails the other two.
+
+The two groups are deliberately separate, because they prove different things: the
+reconciliation cases prove two *decisions* serialise, the money-movement cases prove
+*any* two spenders serialise. Neither group is evidence for the other.
 
 What PR #3 does **not** change: no provider has been called, all three providers stay at
 level 2, and no deployment exists. Sections 3, 4 and 7 stand as written.
@@ -411,6 +430,10 @@ level 2, and no deployment exists. Sections 3, 4 and 7 stand as written.
 3. A rollback can be blocked by one parked transfer until somebody resolves it.
 4. `restore_commitment` is refused, never queued: a case whose account cannot cover it
    stays parked until the funds position changes or somebody abandons the case explicitly.
-5. `RECONCILIATION_OPERATORS` is a static list of tokens in the environment. Revoking one
+5. A reservation is held until the attempt settles, so a provider that never answers keeps
+   that money reserved while the transfer is `processing`. That is the safe direction, but it
+   does reduce what other cycles can spend meanwhile, and one busy collection account
+   serialises its own payouts.
+6. `RECONCILIATION_OPERATORS` is a static list of tokens in the environment. Revoking one
    means redeploying, and there is no rotation schedule, no expiry and no per-decision
    second approver. It identifies the operator; it does not implement dual control.
