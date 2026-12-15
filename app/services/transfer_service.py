@@ -88,6 +88,18 @@ LATE_SUCCESS_REQUIRES_REVIEW = "late_success_requires_review"
 LOCAL_FUNDS_INSUFFICIENT = "insufficient_local_funds"
 
 
+def _attempt_suffix(transfer: Transfer) -> str:
+    """Distinguish the postings of one attempt from the next.
+
+    A retry re-takes the funds it returned, so its commitment needs its own
+    idempotency key. Without the suffix the second posting would collide with the
+    first and silently return the original, already-reversed transaction: the money
+    would be sent unreserved. The first attempt keeps the bare reference, so
+    nothing about the normal path changes.
+    """
+    return f":{transfer.attempts}" if transfer.attempts else ""
+
+
 def _post_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
     """Record that the funds have left the collection account."""
     suspense = ledger.get_or_create_system_account(
@@ -96,8 +108,8 @@ def _post_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -> N
     transaction = ledger.post_transaction(
         session,
         kind=TransactionKind.SPLIT_DISBURSEMENT,
-        reference=f"payout:{transfer.provider_reference}"[:80],
-        idempotency_key=f"payout:{transfer.provider_reference}"[:120],
+        reference=f"payout:{transfer.provider_reference}{_attempt_suffix(transfer)}"[:80],
+        idempotency_key=f"payout:{transfer.provider_reference}{_attempt_suffix(transfer)}"[:120],
         description="beneficiary payout",
         postings=[
             ledger.Posting(
@@ -134,8 +146,8 @@ def _reverse_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -
     transaction = ledger.post_transaction(
         session,
         kind=TransactionKind.ADJUSTMENT,
-        reference=f"reversal:{transfer.provider_reference}"[:80],
-        idempotency_key=f"reversal:{transfer.provider_reference}"[:120],
+        reference=f"reversal:{transfer.provider_reference}{_attempt_suffix(transfer)}"[:80],
+        idempotency_key=f"reversal:{transfer.provider_reference}{_attempt_suffix(transfer)}"[:120],
         description="payout failed, funds returned",
         postings=[
             ledger.Posting(
@@ -240,6 +252,22 @@ def _recommit(
             "amount_minor": transfer.amount_minor,
         },
     )
+
+
+def reserve_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -> Transfer:
+    """Take the money out of the collection account before the provider is called.
+
+    The commitment used to be posted only when the provider answered, which left a
+    window: two cycles could each check the same balance, both send real payouts, and
+    only then post the debits. Reserving first closes it, because the debit is
+    posted while the account is locked and committed before any network call.
+
+    Posting this is a reservation, not a payment: a failure reverses it, an unknown
+    outcome keeps it, and ``dispatch`` never posts it a second time.
+    """
+    if transfer.ledger_transaction_id is None:
+        _post_commitment(session, transfer, cycle)
+    return transfer
 
 
 def _flag_for_reconciliation(
@@ -476,6 +504,47 @@ def _backoff(attempts: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=delay)
 
 
+def _reserve_for_retry(session: Session, transfer: Transfer, cycle: PayCycle) -> bool:
+    """Re-take funds a previous attempt returned, before sending again.
+
+    Returns False when the account cannot cover the payout, in which case the
+    transfer is scheduled for another try and no provider call is made.
+    """
+    if transfer.reversal_transaction_id is None:
+        # Still reserved from the first attempt: nothing to take back.
+        return True
+
+    account_id = _collection_account_id(session, cycle)
+    ledger.lock_account(session, account_id)
+    available = ledger.account_balance(session, account_id)
+    if available < transfer.amount_minor:
+        transfer.next_attempt_at = _backoff(transfer.attempts)
+        transfer.last_error = (
+            f"funds for a retry are not available: {available} < {transfer.amount_minor}"
+        )[:300]
+        session.flush()
+        return False
+
+    previous_reversal = transfer.reversal_transaction_id
+    transfer.reversal_transaction_id = None
+    _post_commitment(session, transfer, cycle)
+    audit.record_audit(
+        session,
+        action="transfer.reserved_again",
+        entity_type="transfer",
+        actor_user_id=transfer.user_id,
+        entity_id=transfer.id,
+        detail={
+            "attempt": transfer.attempts,
+            "amount_minor": transfer.amount_minor,
+            "previous_reversal_transaction_id": str(previous_reversal),
+            "ledger_transaction_id": str(transfer.ledger_transaction_id),
+        },
+    )
+    session.flush()
+    return True
+
+
 def dispatch(
     session: Session,
     transfer: Transfer,
@@ -525,6 +594,14 @@ def dispatch(
         transfer.status = TransferStatus.PENDING
 
     transfer.attempts += 1
+
+    # A retry sends money again, so it must hold the funds again first. The previous
+    # attempt returned them on failure; taking them back happens under the same
+    # account lock the execution path uses, and if the money is no longer there the
+    # attempt is not sent at all rather than sent unreserved.
+    if not _reserve_for_retry(session, transfer, cycle):
+        return transfer
+
     try:
         result = provider.initiate_transfer(
             recipient_code=beneficiary.provider_recipient_code,

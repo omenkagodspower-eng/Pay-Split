@@ -20,14 +20,30 @@ is backed by a test that fails if the behaviour regresses.
 | I10 | An unverified user is never paid out | limits checked before the first posting | `test_unverified_user_salary_is_not_disbursed` |
 | I11 | `pending` is never reported as paid | cycle status requires every transfer to settle | `test_pending_is_never_treated_as_paid` |
 
-**I13. A reconciliation decision is one serialised unit of work.** The balance check
-and the posting hold a row lock on the transfer and then on its collection account, so two
-decisions cannot both read the same balance and both spend it. No application-level check
-is relied on: the database enforces it, and a test with two real transactions proves the
-second decision blocks, re-reads the new balance and is refused. Tests:
-`test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
+**I13. Every debit of a collection account is serialised on that account.** One discipline,
+applied to every path that takes money out: lock the collection account row, read the
+balance, post, commit. Ordinary split execution takes it before it checks funds; wallet
+allocations and beneficiary commitments are posted while it is held; a reconciliation
+decision takes the transfer row and then the account row; a retry re-takes its funds under
+the same lock. Lock order is always transfer, then collection account, then wallet, so
+nothing deadlocks. No application-level check is relied on: the database enforces it, and
+the tests use real transactions in separate sessions, which is the only way to prove a row
+lock.
+
+A provider call cannot be made while holding the lock, because it can take seconds and its
+own webhook needs the same account to reverse a failure. So the debit is posted and
+committed *before* the network call: that posting is a reservation, not a payment. A failure
+reverses it, an unknown outcome keeps it, and a retry must take the funds again before it is
+allowed to send. That is what stops two cycles, or a cycle and a decision, from each sending
+real money against the same balance.
+
+Tests: `test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_a_second_decision_waits_for_the_first_and_then_sees_the_new_balance`,
-`test_three_decisions_at_once_never_overdraw_the_account`.
+`test_three_decisions_at_once_never_overdraw_the_account`,
+`test_two_executions_on_one_account_cannot_both_spend_the_same_balance`,
+`test_a_reconciliation_and_an_execution_cannot_both_spend_the_same_balance`,
+`test_mixed_concurrent_spending_never_overdraws_the_account`,
+`test_a_retry_does_not_send_money_the_account_no_longer_holds`.
 
 **I12. A late success is never booked automatically.** A payout the provider says succeeded
 after the funds were returned is parked as `reconciliation_required` with the evidence
@@ -106,8 +122,8 @@ calls the internal endpoint:
 ```
 GET  /api/v1/internal/reconciliations                  # open cases with their evidence
 POST /api/v1/internal/reconciliations/{transfer_id}
-     {"decision": "restore_commitment" | "leave_unresolved",
-      "operator": "...", "note": "..."}
+     Authorization: Bearer <operator token>
+     {"decision": "restore_commitment" | "leave_unresolved", "note": "..."}
 ```
 
 `restore_commitment` posts the recommit that makes the books agree with the provider. It is
@@ -122,8 +138,9 @@ the operator and note, and the original evidence is kept and extended, never del
 Authorization is separate from the scheduler's. The cron tick holds `INTERNAL_JOB_SECRET`
 and may run work; it may not decide that money moved. A reconciliation needs a bearer token
 from `RECONCILIATION_OPERATORS`, and the operator name recorded in the audit trail is the
-one that token authenticates, never a name supplied in the request. Either endpoint is a
-user route. There is no path from a webhook to a booking.
+one that token authenticates, never a name supplied in the request. Neither endpoint is a
+user route: both are internal operational routes, reachable only with a service credential
+or an operator token, and there is no path from a webhook to a booking.
 
 Tests: `tests/test_late_success_reconciliation.py`, including the regression review asked
 for: unrelated merchant funds cannot trigger a restoration.
@@ -181,3 +198,11 @@ These are known, deliberate and stated rather than hidden:
    total 100 when used) but the combination is not exercised by a dedicated test.
 7. **The downgrade refuses to run while a case is open.** That is the safe direction, but
    it means a rollback can be blocked by one parked transfer until somebody resolves it.
+8. **A reservation is held until the attempt settles.** Funds are committed before the
+   provider is called and returned only when the attempt fails, so a provider that never
+   answers keeps that money reserved while the transfer is `processing`. That is the
+   intended direction (reserved is safer than sent-unfunded), but it does reduce the
+   balance available to other cycles until the attempt resolves.
+9. **The lock is per collection account, not per merchant.** Two different users never
+   contend, and one account's payouts serialise with that account's decisions. This is a
+   throughput cost on a single hot account, not a correctness gap.

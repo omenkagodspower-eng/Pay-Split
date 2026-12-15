@@ -218,8 +218,14 @@ def execute_cycle(
 
     report.unallocated_minor = plan.unallocated_minor
 
-    # Funds first: nothing is posted against money that is not there.
-    available = collection_service.collection_balance(session, account)
+    # Funds first: nothing is posted against money that is not there. The account
+    # is locked before the balance is read, so a competing execution or a
+    # reconciliation decision on the same account cannot read the same balance and
+    # spend it twice. Every path that debits a collection account takes this lock
+    # first, and nothing else takes it while holding a wallet lock.
+    account_id = collection_service.collection_ledger_account_id(account)
+    ledger.lock_account(session, account_id)
+    available = ledger.account_balance(session, account_id)
     if available < plan.allocated_minor:
         return _fail(
             session,
@@ -275,6 +281,7 @@ def execute_cycle(
             }
         )
 
+    reserved: list = []
     for allocation in beneficiary_allocations:
         transfer = transfer_service.create_transfer(
             session,
@@ -283,11 +290,20 @@ def execute_cycle(
             amount_minor=allocation.amount_minor,
             item_key=allocation.key,
         )
+        reserved.append(transfer_service.reserve_commitment(session, transfer, cycle))
+
+    # Commit while still holding the account lock, then let it go. A provider call
+    # can take seconds and its webhook needs this same account to reverse a failure,
+    # so the lock is released before any network work starts. The money is already
+    # reserved by then, which is what stops a second worker spending it.
+    session.commit()
+
+    for transfer in reserved:
         transfer = transfer_service.dispatch(session, transfer, provider=provider, cycle=cycle)
         report.transfers.append(
             {
                 "transfer_id": str(transfer.id),
-                "beneficiary_id": str(allocation.target_id),
+                "beneficiary_id": str(transfer.beneficiary_id),
                 "amount_minor": transfer.amount_minor,
                 "status": transfer.status.value,
                 "reference": transfer.provider_reference,

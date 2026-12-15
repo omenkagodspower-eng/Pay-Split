@@ -244,12 +244,17 @@ def test_partial_failure_keeps_the_failed_half_in_the_collection_account(
 
     transfer = session.scalar(sa.select(Transfer))
     assert transfer is not None
-    # The first attempt failed before any money was committed, so there is nothing
-    # to reverse, and a retry is scheduled rather than a write-off.
+    # The funds were reserved before the provider was called, so the failed attempt
+    # is visible as a commitment and its reversal rather than as nothing at all. The
+    # money is back, and a retry is scheduled rather than a write-off.
     assert transfer.status is TransferStatus.PENDING
     assert transfer.attempts == 1
-    assert transfer.ledger_transaction_id is None
-    assert transfer.reversal_transaction_id is None
+    assert transfer.ledger_transaction_id is not None
+    assert transfer.reversal_transaction_id is not None
+    assert (
+        client.get("/api/v1/collection-account", headers=bvn_user).json()["balance_minor"]
+        == 1_000_000
+    )
 
     # Exhaust the retry budget; every attempt reuses the same reference.
     for _ in range(3):
