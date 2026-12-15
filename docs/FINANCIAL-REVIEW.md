@@ -34,8 +34,11 @@ A provider call cannot be made while holding the lock, because it can take secon
 own webhook needs the same account to reverse a failure. So the debit is posted and
 committed *before* the network call: that posting is a reservation, not a payment. A failure
 reverses it, an unknown outcome keeps it, and a retry must take the funds again before it is
-allowed to send. That is what stops two cycles, or a cycle and a decision, from each sending
-real money against the same balance.
+allowed to send, refusing to send at all when the account no longer covers the amount. That
+is what stops two cycles, or a cycle and a decision, from each sending real money against the
+same balance. The last two tests above take the account row with `FOR UPDATE NOWAIT` from
+inside the provider call and assert they get it, so the lock is provably released before
+every network call rather than merely intended to be.
 
 Tests: `test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_a_second_decision_waits_for_the_first_and_then_sees_the_new_balance`,
@@ -43,7 +46,10 @@ Tests: `test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_two_executions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_a_reconciliation_and_an_execution_cannot_both_spend_the_same_balance`,
 `test_mixed_concurrent_spending_never_overdraws_the_account`,
-`test_a_retry_does_not_send_money_the_account_no_longer_holds`.
+`test_a_retry_does_not_send_money_the_account_no_longer_holds`,
+`test_a_retry_that_can_be_funded_reserves_again_and_is_audited`,
+`test_no_account_lock_is_held_while_the_provider_is_called`,
+`test_no_account_lock_is_held_while_a_retry_is_sent`.
 
 **I12. A late success is never booked automatically.** A payout the provider says succeeded
 after the funds were returned is parked as `reconciliation_required` with the evidence
@@ -91,20 +97,28 @@ account and the transfer was considered settled. `dispatch` refuses to act on a
 successful transfer, so nothing ever retried: the books said the money had been paid,
 the collection account said otherwise, and the beneficiary received nothing.
 
-**Now:** the reversal stays in the ledger as history, and a second transaction
-(`recommit:<reference>`) restores the commitment so the books follow the provider. The
-conflict is written to the audit log with both transaction ids. Test:
-`test_a_success_after_a_reversal_restores_the_commitment`.
+**Superseded historical behaviour (removed; recorded only to show what changed).** Two
+earlier attempts at this fix are no longer in the code and must not be read as current:
 
-**Nothing is booked automatically (corrected after review).** The first version of this
-fix restored the commitment whenever the ledger covered it *and* Paystack's balance
-endpoint reported enough cash. Review rejected that: Paystack reports a **merchant-wide**
-balance, not a balance per dedicated account, so a healthy merchant balance may be another
-customer's money. It cannot prove that *this customer's* collection account still holds the
-amount, and using it would have been guessing with someone else's funds.
+* *v1, automatic recommit.* A late success posted `recommit:<reference>` and set the transfer
+  to `success` whenever the ledger covered the amount. That assumed the funds were still in
+  the collection account, which is exactly what a late success disproves: the reversal had
+  already returned them, so the recommit spent money the account might not hold.
+* *v2, automatic recommit gated on a provider balance.* It restored the commitment only when
+  the ledger covered it *and* Paystack's `GET /balance` reported enough cash. Review rejected
+  that: Paystack reports a **merchant-wide** balance, not a balance per dedicated account, so
+  a healthy merchant balance may be another customer's money. It cannot prove that *this
+  customer's* collection account still holds the amount, and using it would have been
+  guessing with someone else's funds.
+
+Both versions were removed with their tests. The old test that pinned the automatic
+restoration no longer exists; the behaviour is pinned instead by
+`test_a_success_after_a_reversal_is_parked_until_a_person_decides`, which asserts the
+opposite: nothing is booked and the transfer waits for a person.
 
 Paystack exposes no per-dedicated-account balance, so the position cannot be established
-from provider data at all. The honest consequence is that nothing is booked automatically:
+from provider data at all. **Current behaviour:** the honest consequence is that nothing is
+booked automatically:
 
 * a late success always moves the transfer to `reconciliation_required`;
 * nothing is posted, no provider instruction is sent, and the funds stay counted as held,
