@@ -23,6 +23,17 @@ happens under the workflow.
 
 Everything from here is on a branch.
 
+**What this dossier is now.** Review asked for this record to be corrected once the
+late-success defect was fixed properly. That fix is **PR #3**
+(`fix/late-success-reconciliation`, commit `e789391`), which is **open and unmerged**:
+`main` is still `8a89bf8`. This dossier therefore describes two things separately and never
+blends them:
+
+* what `main` at `8a89bf8` does (sections 1 to 7, unchanged by PR #3);
+* what PR #3 changes, and which claims in this dossier it supersedes (section 10).
+
+Where the two differ, the difference is stated rather than quietly overwritten.
+
 ## 1. Where each required review item lives
 
 All of these are already on `main` in `6bc47f2` (the review is of that commit):
@@ -43,20 +54,49 @@ All of these are already on `main` in `6bc47f2` (the review is of that commit):
 Every row was run individually; the results below are from those runs, not from the
 aggregate suite.
 
-### 2.1 Late success after a reversal
+### 2.1 Late success after a reversal — **superseded by PR #3**
 
-**Test:** `tests/test_financial_review.py::test_a_success_after_a_reversal_restores_the_commitment` — PASS
+**On `main` (`6bc47f2`):** a `transfer.failed` reverses the commitment, and a later
+`transfer.success` for the same transfer restores it with a second transaction
+(`recommit:<reference>`), so the transfer reads `success` and the ledger follows the
+provider. Test: `test_a_success_after_a_reversal_restores_the_commitment` — PASS on `main`.
 
-**What it proves.** A `transfer.failed` reverses the commitment (funds return to the
-collection account). If a `transfer.success` then arrives for the same transfer, the
-transfer becomes `success` *and* the commitment is restored with a second transaction
-(`recommit:<reference>`), so the ledger follows the provider. The audit log records the
-conflict with both transaction ids. Before the fix, the transfer read `success` while the
-money sat in the collection account and nothing ever retried: the books said the
-beneficiary was paid, the account said otherwise.
+**Why that was not good enough.** Restoring the commitment debits the collection account,
+which assumes the money is still there. On `main` that assumption is never checked. Review
+also rejected the first attempt at checking it, which used Paystack's balance endpoint:
+that endpoint reports a **merchant-wide** balance, not one per dedicated account, so it can
+report another customer's cash as this customer's headroom.
 
-**Code:** `transfer_service.apply_result` → `_recommit` when
-`reversal_transaction_id is not None`.
+**What PR #3 does instead** (`e789391`, open and unmerged):
+
+* Paystack exposes no per-dedicated-account balance, so the position cannot be established
+  from provider data at all. `available_balance()` was therefore **removed** from the
+  provider protocol rather than left in place for a decision it cannot support.
+* A late success **always** parks the transfer in `reconciliation_required`. Nothing is
+  posted, no provider instruction is sent, and the funds stay counted as held.
+* The evidence is recorded: the reason, the amount, that account's ledger balance at
+  detection, the provider reference and transfer code, the commitment and reversal
+  transaction ids, the conflicting event, and the time.
+* Resolution is an explicit, audited decision through
+  `POST /api/v1/internal/reconciliations/{id}`, guarded by the existing internal secret.
+  `restore_commitment` posts the recommit and is refused (409) when the transfer's **own**
+  collection account cannot cover it; `leave_unresolved` records the review and posts
+  nothing. Both are idempotent and both keep the original evidence.
+* The scheduler's automatic resolution loop is **deleted**, so no background job and no
+  webhook can reach a booking on its own.
+
+**Tests on the PR #3 branch (all PASS):** `test_a_late_success_is_parked_and_never_booked_automatically`;
+`test_another_customers_money_cannot_trigger_a_restoration`;
+`test_a_parked_transfer_records_the_evidence_and_the_conflict`;
+`test_a_person_can_book_the_payout_once_the_case_is_reviewed`;
+`test_the_same_decision_twice_posts_one_commitment`;
+`test_booking_is_refused_when_the_collection_account_cannot_cover_it`;
+`test_leaving_a_case_unresolved_posts_nothing_and_records_the_review`;
+`test_the_scheduler_never_resolves_a_parked_transfer`.
+
+The `main` test named above is replaced on that branch by
+`test_a_success_after_a_reversal_is_parked_until_a_person_decides`, which asserts the new
+contract end to end.
 
 ### 2.2 Duplicate failure callbacks
 
@@ -167,8 +207,10 @@ Seven layers, in the order they act:
 6. **Uncertainty never becomes a resend.** An ambiguous response is verified before any
    retry, and a resend only happens when the provider says the reference does not exist,
    under the same reference. (`test_an_uncertain_transfer_is_verified_before_any_retry`)
-7. **A reversal cannot double.** Reversals are guarded three ways, and a late success
-   restores the commitment rather than paying again. (`test_a_repeated_failure_webhook_reverses_only_once`)
+7. **A reversal cannot double.** Reversals are guarded three ways
+   (`test_a_repeated_failure_webhook_reverses_only_once`). A late success never books
+   itself: it parks, and booking needs an explicit audited decision, so it cannot pay
+   twice either (PR #3).
 
 **Honest limit:** layers 1 to 7 guarantee *this system* never creates a second payout
 instruction. Whether Paystack itself rejects a duplicate reference is documented provider
@@ -228,6 +270,8 @@ what is needed to move each one to level 3.
 
 ## 5. Test results
 
+**These are `main` at `8a89bf8`.** PR #3's numbers are in section 10, measured separately.
+
 ```
 $ python -m ruff check .
 All checks passed!
@@ -257,8 +301,16 @@ all 40 passed.
 | `0002_execution` | KYC check type, cycle execution bookkeeping, transfer reversal link | Yes |
 | `0003_rate_limits` | `rate_limit_counters` | Yes |
 
-All three are additive. The round trip above (up, down one, up) was run on a fresh
-PostgreSQL 16 instance for this review.
+All three are on `main` and additive. The round trip above (up, down one, up) was run on a
+fresh PostgreSQL 16 instance for this review.
+
+**PR #3 adds `0004_reconciliation`** (not on `main`): it widens `transfers.status` from 16
+to 32 characters and adds `transfers.reconciliation_detail` (JSONB). Its `downgrade()`
+**refuses to run** while any transfer is parked in `reconciliation_required`, because both
+destructive alternatives (writing the status off as `failed`, dropping the detail) delete
+the record of a payout nobody has accounted for. Two tests prove the refusal and the clean
+path. That makes `0004` conditionally reversible rather than unconditionally reversible,
+which is a deliberate exception to the pattern above.
 
 ## 7. Deployment preparation
 
@@ -271,6 +323,7 @@ Prepared and committed, and **not deployed**:
 | `render.yaml` | Docker service, `/health/ready` health check, generated secrets |
 | `.github/workflows/scheduler.yml` | 10-minute tick, also keeps a free instance warm |
 | `docs/DEPLOYMENT.md` | Neon, Render, cron, webhooks, restart recovery, troubleshooting |
+| Preflight script | `scripts/preflight.py` — **PR #4, not on `main`**: checks configuration, migration head and required tables, prints no secret values |
 
 No live deployment is claimed, and no endpoint has been tested against a deployed
 instance. It stays blocked until a Neon project and a Render service exist, both of which
@@ -282,9 +335,12 @@ require the owner's account.
 2. No live deployment exists. The Dockerfile build is unverified.
 3. A permanently ambiguous transfer stays `processing` on a backoff and needs a human to
    reconcile it. Writing it off automatically could pay twice, so it does not.
-4. A re-commit after a late success assumes the funds are still in the collection account.
-   If they are not, the balance goes negative, which is the honest signal that manual
-   reconciliation is needed.
+4. **A late success assumes the funds are still in the collection account** on `main`. PR #3
+   removes the assumption: it parks the transfer instead of booking it, and only an
+   explicit audited decision books it. The remaining limitation after PR #3 is operational:
+   a parked case waits for a person indefinitely, there is no alert on open cases, and the
+   decision checks the ledger for that account rather than a provider balance (no
+   per-account balance exists).
 5. The "1 approving review" rule cannot be satisfied with one owner account, because
    GitHub forbids approving your own PR. A second collaborator with write access is
    needed; the CEO bypass is the documented fallback after both approvals.
@@ -295,3 +351,51 @@ require the owner's account.
 
 This PR is **open and unmerged**. It will not be merged by its author. It awaits Lead
 Software Engineer review and CEO approval, in that order, per `docs/GIT-WORKFLOW.md`.
+
+## 10. PR #3: measured results, and exactly what it supersedes
+
+Measured on `fix/late-success-reconciliation` at `e789391`, on real PostgreSQL 16. These
+numbers are **not** `main`'s, and `main` has not moved.
+
+```
+$ python -m ruff check .
+All checks passed!
+
+$ python -m pytest -q
+193 passed, 0 failed, 0 skipped
+
+$ python -m pytest tests/test_late_success_reconciliation.py -q
+15 passed
+
+$ python -m pytest --cov=app --cov-report=term -q
+TOTAL   3131   221   93%
+
+$ alembic upgrade head && alembic downgrade -1 && alembic upgrade head
+upgrade head: exit=0
+downgrade -1: exit=0
+upgrade head: exit=0
+```
+
+| This dossier said | Status after PR #3 |
+|---|---|
+| 2.1 "a late success restores the commitment" | **Superseded.** It parks the transfer; booking needs an explicit audited decision |
+| 2.1 test `..._restores_the_commitment` | **Replaced** by `..._is_parked_until_a_person_decides` |
+| 6 "`0003_rate_limits` is the head" | **Superseded on that branch** by `0004_reconciliation`, whose downgrade refuses while a case is open |
+| 8.4 "a re-commit assumes the funds are there" | **Superseded.** Nothing re-commits automatically; the assumption is gone |
+| 1 "Postman collection: 43 requests" | 43 on `main`; **45** on the PR #3 branch, regenerated from the live schema with the two reconciliation endpoints |
+| 5 "178 tests" | 178 on `main`; **193** on the PR #3 branch |
+
+What PR #3 does **not** change: no provider has been called, all three providers stay at
+level 2, and no deployment exists. Sections 3, 4 and 7 stand as written.
+
+**Remaining financial limitations after PR #3**, stated so they are not mistaken for solved:
+
+1. A parked payout waits for a person, indefinitely, by design. There is no alert or
+   escalation on open cases, and the cycle stays `partial` while one is open.
+2. The decision checks the transfer's own collection account **ledger** balance. That is
+   the right scope, but it is our record rather than the provider's: a provider-side
+   movement we never received is invisible to it. The operator's evidence review covers
+   that gap, and the endpoint refuses to proceed without one.
+3. A rollback can be blocked by one parked transfer until somebody resolves it.
+4. `restore_commitment` is refused, never queued: a case whose account cannot cover it
+   stays parked until the funds position changes or somebody abandons the case explicitly.
