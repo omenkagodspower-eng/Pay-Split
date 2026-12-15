@@ -104,12 +104,20 @@ real PostgreSQL (not SQLite) for every run
 
 New in this period:
 
-| File | Tests | Focus |
+| File | Tests collected | Focus |
 |---|---|---|
-| `tests/test_financial_review.py` | 25 | Invariants, reversals, retries, rounding, duplicate prevention |
-| `tests/test_concurrency.py` | 6 | Two threads against the real database |
-| `tests/test_security.py` | 21 | Throttling, error disclosure, log redaction, authorization |
+| `tests/test_financial_review.py` | 6 | Invariants, reversals, retries, rounding, duplicate prevention |
+| `tests/test_concurrency.py` | 3 | Two threads against the real database |
+| `tests/test_security.py` | 17 | Throttling, error disclosure, log redaction, authorization |
 | `tests/test_pay_cycles_api.py` | 6 | History, detail, reconciliation |
+
+**Correction.** The first version of this table said 25, 6 and 21 for the first three
+files. Those counts were wrong. The figures above are the collected counts from
+`pytest --collect-only`, and the 178 total was and remains correct. Per-file collection
+for the whole suite: auth 11, authorization 2, beneficiaries 6, collection accounts 6,
+concurrency 3, fake provider 4, financial review 6, health 2, KYC 12, ledger 7, limits 4,
+pay cycles 6, provider adapters 18, reconciliation 4, scheduler 10, security 17, split
+engine 15, split execution 11, split rules 9, transfers 7, wallets 7, webhooks 11.
 
 ### The eight scenarios that were asked for
 
