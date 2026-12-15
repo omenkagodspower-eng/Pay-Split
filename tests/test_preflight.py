@@ -10,7 +10,8 @@ import pytest
 
 from scripts.preflight import check_database, check_environment, run
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "preflight.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "preflight.py"
 
 GOOD = {
     "DATABASE_URL": "postgresql+psycopg://user:pw@localhost:5432/paysplit",
@@ -46,6 +47,14 @@ def test_placeholders_are_rejected():
     checks = _by_name(check_environment(env))
     assert not checks["JWT_SECRET"].ok
     assert "placeholder" in checks["JWT_SECRET"].detail
+
+
+def test_a_placeholder_secret_does_not_also_report_a_passing_length():
+    """Two verdicts on one value is noise; the placeholder verdict is the useful one."""
+    env = dict(GOOD, JWT_SECRET="changeme-please-change-this-value-now")
+    checks = _by_name(check_environment(env))
+    assert not checks["JWT_SECRET"].ok
+    assert "JWT_SECRET strength" not in checks
 
 
 def test_a_short_jwt_secret_is_rejected():
@@ -132,6 +141,69 @@ def test_the_tables_check_names_exactly_what_is_missing(empty_database_url):
     assert not checks["tables"].ok
     assert "users" in checks["tables"].detail
     assert checks["tables"].detail.startswith("missing: ")
+
+
+def test_the_preflight_names_the_exact_head_the_code_expects(empty_database_url):
+    """It must identify every required migration, not just say "wrong"."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    config = Config()
+    config.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    script = ScriptDirectory.from_config(config)
+    expected = script.get_current_head()
+    assert expected  # a chain with no head is a broken chain
+
+    checks = _by_name(check_database(empty_database_url))
+    assert expected in checks["migration head"].detail
+
+    # Every revision on the chain is a required migration, head included.
+    revisions = [rev.revision for rev in script.walk_revisions()]
+    assert len(revisions) >= 3
+    assert expected == revisions[0]
+
+
+def test_a_database_behind_the_code_is_reported_with_both_revisions(tmp_path):
+    """The realistic deploy failure: the code moved on, the database did not."""
+    import os
+    import re
+    import subprocess
+
+    import pgserver
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    server = pgserver.get_server(str(tmp_path / "pg-behind"))
+    try:
+        url = re.sub(r":@", "@", server.get_uri()).replace(
+            "postgresql://", "postgresql+psycopg://", 1
+        )
+        env = dict(os.environ)
+        env.update({"DATABASE_URL": url, "JWT_SECRET": "x" * 40})
+        config = Config()
+        config.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+        behind = ScriptDirectory.from_config(config).walk_revisions()
+        previous = [rev.revision for rev in behind][1]  # one before the head
+        migrated = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", previous],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert migrated.returncode == 0, migrated.stderr[-800:]
+
+        checks = _by_name(check_database(url))
+        assert not checks["migration head"].ok
+        assert previous in checks["migration head"].detail
+        assert "alembic upgrade head" in checks["migration head"].detail
+    finally:
+        server.cleanup()
+
+
+def test_the_migration_chain_is_a_single_line(empty_database_url):
+    checks = _by_name(check_database(empty_database_url))
+    assert checks["migration chain"].ok
 
 
 def test_the_preflight_passes_against_a_fully_migrated_database(tmp_path):

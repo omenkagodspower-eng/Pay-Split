@@ -99,7 +99,7 @@ def check_environment(environ: dict[str, str] | None = None) -> list[Check]:
             checks.append(Check(name, True, "set"))
 
     jwt_secret = (env.get("JWT_SECRET") or "").strip()
-    if jwt_secret:
+    if jwt_secret and not _looks_like_placeholder(jwt_secret):
         checks.append(
             Check(
                 "JWT_SECRET strength",
@@ -174,7 +174,7 @@ def check_database(url: str, *, script_location: str = "alembic") -> list[Check]
     finally:
         engine.dispose()
 
-    checks.append(_check_migration_head(url, script_location))
+    checks.extend(_check_migration_head(url, script_location))
     checks.extend(_check_tables(url))
     return checks
 
@@ -186,21 +186,36 @@ def _scrub(message: str, url: str) -> str:
     return message.splitlines()[0][:200] if message else "unknown error"
 
 
-def _check_migration_head(url: str, script_location: str) -> Check:
+def _check_migration_head(url: str, script_location: str) -> list[Check]:
+    """One check for the revision the database is at, one for the chain itself."""
     try:
         import sqlalchemy as sa  # noqa: F401  (imported for the engine below)
 
         from alembic.config import Config
         from alembic.script import ScriptDirectory
     except Exception as exc:  # pragma: no cover
-        return Check("migration head", False, f"alembic unavailable: {exc}")
+        return [Check("migration head", False, f"alembic unavailable: {exc}")]
 
     try:
         config = Config()
         config.set_main_option("script_location", script_location)
-        expected = ScriptDirectory.from_config(config).get_current_head()
+        script = ScriptDirectory.from_config(config)
+        heads = script.get_heads()
+        expected = script.get_current_head()
     except Exception as exc:
-        return Check("migration head", False, f"cannot read revisions: {exc}"[:200])
+        return [Check("migration head", False, f"cannot read revisions: {exc}"[:200])]
+
+    checks: list[Check] = []
+    # Two heads means the revision chain has branched. Alembic will refuse to
+    # upgrade a branched chain without a merge revision, so this is a deployment
+    # blocker rather than a style issue.
+    checks.append(
+        Check(
+            "migration chain",
+            len(heads) <= 1,
+            "single head" if len(heads) <= 1 else f"branched: {', '.join(sorted(heads))}",
+        )
+    )
 
     engine = sa.create_engine(url, pool_pre_ping=True)
     try:
@@ -209,22 +224,31 @@ def _check_migration_head(url: str, script_location: str) -> Check:
                 sa.text("SELECT version_num FROM alembic_version")
             ).first()
     except Exception:
-        return Check(
-            "migration head",
-            False,
-            "alembic_version is absent: run 'alembic upgrade head'",
-        )
+        return [
+            *checks,
+            Check(
+                "migration head",
+                False,
+                "alembic_version is absent: run 'alembic upgrade head' "
+                f"(code expects {expected})",
+            ),
+        ]
     finally:
         engine.dispose()
 
     current = row[0] if row else None
     if current == expected:
-        return Check("migration head", True, str(current))
-    return Check(
-        "migration head",
-        False,
-        f"database is at {current}, code expects {expected}: run 'alembic upgrade head'",
-    )
+        checks.append(Check("migration head", True, str(current)))
+    else:
+        checks.append(
+            Check(
+                "migration head",
+                False,
+                f"database is at {current}, code expects {expected}: "
+                "run 'alembic upgrade head'",
+            )
+        )
+    return checks
 
 
 def _check_tables(url: str) -> list[Check]:

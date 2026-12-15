@@ -84,9 +84,19 @@ python scripts/preflight.py
 
 Run it in the deployed environment, or locally with the production environment loaded.
 It checks that the required variables are present and are not placeholders, that the
-database connects, that the migration head matches the code, and that every table the
-application needs exists. It prints `PASS` or `FAIL` per check and exits non-zero if
-anything failed.
+database connects, that the revision chain has a single head, that the database is at the
+revision the code expects, and that every table the application needs exists. It prints
+`PASS` or `FAIL` per check and exits non-zero if anything failed.
+
+A database that is behind the code is reported with both revisions, which is the failure
+that actually happens on a deploy:
+
+```
+[FAIL] migration head: database is at 0002_execution, code expects 0003_rate_limits: run 'alembic upgrade head'
+```
+
+A branched revision chain is reported separately, because Alembic refuses to upgrade one
+without a merge revision.
 
 It prints no secret values: only whether a value is present, how long it is, and whether
 it looks like a placeholder. That means the output is safe to paste into an issue, a
