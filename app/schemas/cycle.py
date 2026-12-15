@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.enums import PayCycleStatus, TransferStatus
 
@@ -58,3 +59,18 @@ class WebhookAck(BaseModel):
     status: str
     duplicate: bool = False
     detail: dict | None = None
+
+
+class TransferReconciliationOut(BaseModel):
+    transfer_id: str
+    status: TransferStatus
+    amount_minor: int
+    provider_reference: str
+    detail: dict | None
+    changed: bool
+
+
+class TransferReconciliationIn(BaseModel):
+    decision: Literal["restore_commitment", "leave_unresolved"]
+    operator: str = Field(min_length=2, max_length=120)
+    note: str = Field(min_length=4, max_length=500)

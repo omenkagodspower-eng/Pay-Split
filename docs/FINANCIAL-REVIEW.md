@@ -20,11 +20,11 @@ is backed by a test that fails if the behaviour regresses.
 | I10 | An unverified user is never paid out | limits checked before the first posting | `test_unverified_user_salary_is_not_disbursed` |
 | I11 | `pending` is never reported as paid | cycle status requires every transfer to settle | `test_pending_is_never_treated_as_paid` |
 
-**I12. A commitment is restored only against a verified funds position.** A payout the
-provider says succeeded after the funds were returned is booked only when the ledger can
-cover it and the provider confirms the cash. Otherwise the transfer is parked as
-`reconciliation_required` with the evidence attached, and no automatic process may move
-money from that state. Tests: `tests/test_late_success_reconciliation.py`.
+**I12. A late success is never booked automatically.** A payout the provider says succeeded
+after the funds were returned is parked as `reconciliation_required` with the evidence
+attached. Only an explicit, audited reconciliation decision can book it, and only when the
+transfer's own collection account can cover the amount. No automatic process may move money
+out of that state. Tests: `tests/test_late_success_reconciliation.py`.
 
 ## The two questions this review was asked to answer
 
@@ -71,27 +71,48 @@ the collection account said otherwise, and the beneficiary received nothing.
 conflict is written to the audit log with both transaction ids. Test:
 `test_a_success_after_a_reversal_restores_the_commitment`.
 
-**The funds check (added after review).** Restoring the commitment is a debit of the
-collection account, so it is only truthful if the money is really there. Before posting,
-`restore_late_commitment` establishes the position from two sources:
+**Nothing is booked automatically (corrected after review).** The first version of this
+fix restored the commitment whenever the ledger covered it *and* Paystack's balance
+endpoint reported enough cash. Review rejected that: Paystack reports a **merchant-wide**
+balance, not a balance per dedicated account, so a healthy merchant balance may be another
+customer's money. It cannot prove that *this customer's* collection account still holds the
+amount, and using it would have been guessing with someone else's funds.
 
-1. the collection account balance, from the ledger;
-2. the cash the provider reports holding, from `available_balance()`.
+Paystack exposes no per-dedicated-account balance, so the position cannot be established
+from provider data at all. The honest consequence is that nothing is booked automatically:
 
-If the ledger cannot cover the amount, or the provider cannot report a balance, or the
-provider holds less than the ledger would claim after the debit, **nothing is posted**.
-The transfer moves to `reconciliation_required` instead, and records the reason, the
-amount, both balances, the provider reference and transfer code, the commitment and
-reversal transaction ids, and the conflicting event. An unknown balance is never read as
-funded.
+* a late success always moves the transfer to `reconciliation_required`;
+* nothing is posted, no provider instruction is sent, and the funds stay counted as held,
+  so the collection balance remains honest;
+* `available_balance()` was removed from the provider protocol rather than left available
+  for a future decision it cannot support.
 
-A parked transfer is inert: `dispatch` returns immediately, `due_transfers` excludes it,
-and `distributed_minor` still counts the funds as held, so the collection balance stays
-honest. Resolution is retried on a backoff towards an hourly ceiling, and re-checking
-cannot pay anyone because it never sends a provider instruction. Tests:
-`tests/test_late_success_reconciliation.py` (13 cases, including an unreadable balance, a
-balance-endpoint outage, an underfunded collection account, a provider holding one kobo
-less than the ledger would claim, and two late successes posting one commitment).
+The transfer records the evidence an operator needs: the reason, the amount, its own
+collection account's ledger balance at detection, the provider reference and transfer code,
+the commitment and reversal transaction ids, the conflicting event and the time.
+
+**The explicit reconciliation step.** Resolution is a decision, not a retry loop. A person
+calls the internal endpoint:
+
+```
+GET  /api/v1/internal/reconciliations                  # open cases with their evidence
+POST /api/v1/internal/reconciliations/{transfer_id}
+     {"decision": "restore_commitment" | "leave_unresolved",
+      "operator": "...", "note": "..."}
+```
+
+`restore_commitment` posts the recommit that makes the books agree with the provider. It is
+refused (409) when the transfer's own collection account cannot cover the amount, because a
+debit the funds cannot support is the overdraw this path exists to prevent.
+`leave_unresolved` records the review and changes nothing. Both are idempotent: repeating a
+decision on a settled transfer returns it unchanged and posts nothing. Both are audited with
+the operator and note, and the original evidence is kept and extended, never deleted.
+
+The endpoint requires the existing internal secret. It is not a user route, and there is no
+path from a webhook to a booking.
+
+Tests: `tests/test_late_success_reconciliation.py`, including the regression review asked
+for: unrelated merchant funds cannot trigger a restoration.
 
 ### F2. Concurrent duplicates raised an error instead of resolving (fixed)
 
@@ -128,15 +149,21 @@ These are known, deliberate and stated rather than hidden:
    a definitive answer, the transfer keeps being verified on a backoff. It is never
    written off automatically, because writing it off could pay twice. A human must
    reconcile it. This is the safe failure direction, not a resolved state.
-2. **A late success is booked only against a verified funds position.** This is no longer
-   an assumption: an underfunded collection account or an unreadable provider balance
-   parks the transfer in `reconciliation_required` rather than overdrawing. What remains
-   open is that a parked transfer needs a person to clear it once the retries are
-   exhausted, and that the provider balance is merchant-wide rather than per collection
-   account, so it is an upper bound rather than an exact match.
-3. **`distributed_minor` is derived from a reference prefix** (`wallet:<cycle>:…`). It
+2. **A parked payout waits for a person, indefinitely.** Nothing about a
+   `reconciliation_required` transfer resolves on its own, by design, because no provider
+   call can establish that the specific collection account holds the money. The cost is
+   operational: a parked case sits until somebody reviews it, and the cycle stays `partial`
+   meanwhile. There is no SLA, alert or escalation on open cases yet.
+3. **The reconciliation decision trusts the ledger for the collection account.** The check
+   is that this account's own ledger balance covers the amount, which is the right scope
+   (it is not another customer's money) but is still our record, not the provider's. A
+   debit that never reached the ledger, such as a provider-side reversal we never received,
+   would be invisible to it. The operator's evidence review is what covers that gap.
+4. **`distributed_minor` is derived from a reference prefix** (`wallet:<cycle>:…`). It
    is correct and tested, but it couples the calculation to the reference format.
-4. **No automatic reconciliation job against the provider** for transfers older than a
+5. **No automatic reconciliation job against the provider** for transfers older than a
    day. The manual path exists (`verify_transfer`); an automated sweep is not built.
-5. **Mixed fixed and percentage items in one rule** are validated (percentages must
+6. **Mixed fixed and percentage items in one rule** are validated (percentages must
    total 100 when used) but the combination is not exercised by a dedicated test.
+7. **The downgrade refuses to run while a case is open.** That is the safe direction, but
+   it means a rollback can be blocked by one parked transfer until somebody resolves it.

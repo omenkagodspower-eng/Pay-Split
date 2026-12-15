@@ -216,34 +216,6 @@ class PaystackProvider:
         )
 
     # -- collection accounts ---------------------------------------------
-    def available_balance(self) -> int | None:
-        """The merchant's NGN available balance, in kobo.
-
-        Paystack reports the merchant balance rather than a per-virtual-account
-        balance, so this is an upper bound for any single collection account.
-        That is enough for the one question it is asked: does the provider hold
-        at least as much cash as the ledger is about to claim?
-
-        **Unverified.** No request has been made to Paystack from this repository,
-        so the response shape below follows the documented ``GET /balance``
-        payload and nothing more.
-        """
-        try:
-            payload = self._request("GET", "/balance")
-        except (ProviderUnavailable, ProviderRejected):
-            return None
-        rows = payload if isinstance(payload, list) else [payload]
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("currency", "")).upper() != "NGN":
-                continue
-            try:
-                return int(row["balance"])
-            except (KeyError, TypeError, ValueError):
-                return None
-        return None
-
     def create_collection_account(
         self, *, email: str, full_name: str, phone: str | None
     ) -> CollectionAccountResult:

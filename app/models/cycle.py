@@ -92,12 +92,9 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ledger_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
     )
-    # A late success is only booked once the funds position is verified. When it
-    # cannot be, the transfer lands here and records why, with both ledger
-    # references, so nothing is guessed and nothing is paid twice.
-    reconciliation_attempts: Mapped[int] = mapped_column(
-        sa.Integer(), nullable=False, default=0, server_default="0"
-    )
+    # A late success is never booked automatically: no provider call can prove a
+    # single collection account still holds the money. The transfer lands here with
+    # the evidence and both ledger references, and a person decides.
     reconciliation_detail: Mapped[dict | None] = mapped_column(JSONB)
     # Set when a confirmed failure returns the committed funds to the collection
     # account. Both postings stay in the ledger: the audit trail keeps the attempt.

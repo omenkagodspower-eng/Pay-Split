@@ -14,7 +14,7 @@ from app.models.enums import PayCycleStatus, TransactionKind, TransferStatus
 from app.models.ledger import LedgerTransaction
 from app.providers.base import TransferOutcome, TransferResult
 from app.services import execution_service, ledger, transfer_service
-from tests.conftest import fund_salary, signed_paystack_webhook
+from tests.conftest import INTERNAL_JOB_SECRET, fund_salary, signed_paystack_webhook
 
 
 def _setup(client, headers, make_beneficiary, percentage="100.00"):
@@ -44,11 +44,16 @@ def _balance(client, headers) -> int:
     return client.get("/api/v1/collection-account", headers=headers).json()["balance_minor"]
 
 
-def test_a_success_after_a_reversal_restores_the_commitment(
+def test_a_success_after_a_reversal_is_parked_until_a_person_decides(
     client, bvn_user, session, make_beneficiary, payment_provider
 ):
     """Without the fix the transfer reads ``success`` while the money is back in the
-    collection account, so the beneficiary is never paid and nothing retries."""
+    collection account, so the beneficiary is never paid and nothing retries.
+
+    Booking it automatically would be the opposite mistake: the debit assumes the
+    money is still there, and no provider call can prove it is. So it is parked, and
+    the books agree with the provider only once someone confirms the payout.
+    """
     account = _setup(client, bvn_user, make_beneficiary)
     payment_provider.unknown_next = 1
     fund_salary(client, account["account_number"], amount_kobo=2_000_000, reference="late-1")
@@ -83,8 +88,29 @@ def test_a_success_after_a_reversal_restores_the_commitment(
     session.expire_all()
     transfer = session.scalar(sa.select(Transfer))
 
+    # Nothing is booked on the strength of a webhook alone.
+    assert transfer.status is TransferStatus.RECONCILIATION_REQUIRED
+    assert transfer.reversal_transaction_id is not None
+    assert _balance(client, bvn_user) == 2_000_000
+    assert not session.scalars(
+        sa.select(LedgerTransaction).where(LedgerTransaction.reference.like("recommit:%"))
+    ).all()
+
+    # A person confirms it, and only then do the books agree with the provider.
+    response = client.post(
+        f"/api/v1/internal/reconciliations/{transfer.id}",
+        headers={"X-Internal-Secret": INTERNAL_JOB_SECRET},
+        json={
+            "decision": "restore_commitment",
+            "operator": "lead-engineer",
+            "note": "provider statement shows the payout left the account",
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    session.expire_all()
+    transfer = session.scalar(sa.select(Transfer))
     assert transfer.status is TransferStatus.SUCCESS
-    # The books must agree with the provider: the money is gone again.
     assert transfer.reversal_transaction_id is None
     assert _balance(client, bvn_user) == 0
 

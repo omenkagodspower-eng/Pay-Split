@@ -21,7 +21,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.errors import Conflict, NotFound
+from app.core.errors import Conflict, NotFound, ValidationError
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import (
     EntryDirection,
@@ -82,11 +82,10 @@ def _collection_account_id(session: Session, cycle: PayCycle) -> uuid.UUID:
     return _collection_account(session, cycle).ledger_account_id
 
 
-# Why a late success could not be booked. Stored on the transfer so an operator
-# knows what to look at without replaying the logs.
-BALANCE_UNAVAILABLE = "balance_unavailable"
+# Why a transfer is parked. Stored on the transfer so an operator knows what to
+# look at without replaying the logs.
+LATE_SUCCESS_REQUIRES_REVIEW = "late_success_requires_review"
 LOCAL_FUNDS_INSUFFICIENT = "insufficient_local_funds"
-PROVIDER_FUNDS_INSUFFICIENT = "provider_funds_insufficient"
 
 
 def _post_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
@@ -157,19 +156,28 @@ def _reverse_commitment(session: Session, transfer: Transfer, cycle: PayCycle) -
     session.flush()
 
 
-def _recommit(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
+def _recommit(
+    session: Session,
+    transfer: Transfer,
+    cycle: PayCycle,
+    *,
+    operator: str,
+    note: str,
+) -> None:
     """Restore a commitment that a reversal had returned.
 
-    This is what a success arriving after a failure means: the provider is the
-    authority on whether money moved, so the ledger follows the provider. The
-    reversal is left in place and a new transaction is posted, because editing
-    history would hide that the money once came back.
+    This is what a late success means: the provider is the authority on whether
+    money moved, so the ledger follows the provider. The reversal is left in place
+    and a new transaction is posted, because editing history would hide that the
+    money once came back.
 
-    Without this the transfer would read ``success`` while the funds sat in the
-    collection account: the beneficiary unpaid, and nothing left to retry.
+    Only an explicit reconciliation decision reaches this function. Nothing
+    automatic calls it, because no automatic process can establish that the
+    specific collection account still holds the funds.
 
-    Never call this directly. ``restore_late_commitment`` verifies the funds
-    position first, because posting this debit assumes the money is there.
+    The reconciliation evidence is kept, not cleared: the record of the conflict
+    is the audit trail, and a resolution is appended to it rather than replacing
+    it.
     """
     suspense = ledger.get_or_create_system_account(
         session, ledger.SUSPENSE_CODE, LedgerAccountKind.SUSPENSE
@@ -198,10 +206,21 @@ def _recommit(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
     )
     transfer.ledger_transaction_id = transaction.id
     transfer.reversal_transaction_id = None
-    transfer.reconciliation_detail = None
     transfer.status = TransferStatus.SUCCESS
     transfer.next_attempt_at = None
     transfer.last_error = None
+    detail = dict(transfer.reconciliation_detail or {})
+    detail["resolution"] = {
+        "decision": "commitment_restored",
+        "operator": operator,
+        "note": note,
+        "recommit_transaction_id": str(transaction.id),
+        "reversal_transaction_id": (
+            str(previous_reversal) if previous_reversal is not None else None
+        ),
+        "resolved_at": datetime.now(UTC).isoformat(),
+    }
+    transfer.reconciliation_detail = detail
     session.flush()
 
     audit.record_audit(
@@ -212,7 +231,11 @@ def _recommit(session: Session, transfer: Transfer, cycle: PayCycle) -> None:
         entity_id=transfer.id,
         detail={
             "resolution": "success after reversal, commitment restored",
-            "reversal_transaction_id": str(previous_reversal),
+            "operator": operator,
+            "note": note,
+            "reversal_transaction_id": (
+                str(previous_reversal) if previous_reversal is not None else None
+            ),
             "recommit_transaction_id": str(transaction.id),
             "amount_minor": transfer.amount_minor,
         },
@@ -225,24 +248,22 @@ def _flag_for_reconciliation(
     *,
     reason: str,
     available_local: int | None,
-    provider_balance: int | None,
     provider_error: str | None = None,
 ) -> None:
     """Park a late success that cannot be booked safely.
 
-    Nothing is posted and nothing is sent. The transfer records the contradiction
-    and both ledger references, so the decision is made by a person with the
-    evidence in front of them rather than by a retry loop.
+    Nothing is posted and nothing is sent. The transfer records the contradiction,
+    both ledger references and the position of its own collection account, so the
+    decision is made by a person with the evidence in front of them rather than by
+    a retry loop.
     """
     transfer.status = TransferStatus.RECONCILIATION_REQUIRED
-    transfer.reconciliation_attempts += 1
-    transfer.next_attempt_at = _reconciliation_backoff(transfer.reconciliation_attempts)
+    transfer.next_attempt_at = None
     transfer.last_error = f"reconciliation required: {reason}"[:300]
     transfer.reconciliation_detail = {
         "reason": reason,
         "amount_minor": transfer.amount_minor,
-        "available_local_minor": available_local,
-        "provider_balance_minor": provider_balance,
+        "collection_account_balance_minor": available_local,
         "provider_error": provider_error,
         "provider_reference": transfer.provider_reference,
         "provider_transfer_code": transfer.provider_transfer_code,
@@ -258,6 +279,7 @@ def _flag_for_reconciliation(
         ),
         "conflicting_event": "success after reversal",
         "flagged_at": datetime.now(UTC).isoformat(),
+        "resolution": None,
     }
     session.flush()
 
@@ -270,8 +292,7 @@ def _flag_for_reconciliation(
         detail={
             "reason": reason,
             "amount_minor": transfer.amount_minor,
-            "available_local_minor": available_local,
-            "provider_balance_minor": provider_balance,
+            "collection_account_balance_minor": available_local,
             "provider_reference": transfer.provider_reference,
             "commitment_transaction_id": transfer.reconciliation_detail[
                 "commitment_transaction_id"
@@ -283,81 +304,108 @@ def _flag_for_reconciliation(
     )
 
 
-def restore_late_commitment(
-    session: Session,
-    transfer: Transfer,
-    cycle: PayCycle | None = None,
-    *,
-    provider: PaymentProvider | None = None,
-) -> bool:
-    """Book a payout the provider says succeeded after we had returned the funds.
+def park_late_commitment(session: Session, transfer: Transfer) -> Transfer:
+    """Handle a payout the provider says succeeded after we returned the funds.
 
-    Returns ``True`` when the commitment was restored, ``False`` when the transfer
-    was flagged for reconciliation instead.
+    It is always parked. Paystack reports a merchant-wide balance, not a balance
+    per dedicated account, so no provider call can prove that *this customer's*
+    collection account still holds the money: a healthy merchant balance may be
+    another customer's. Establishing the position from the merchant total would be
+    guessing with someone else's funds, so this refuses to guess.
 
-    The funds position is checked before anything is posted, because the debit
-    this restores is only truthful if the money is really there:
-
-    * the collection account must still hold the amount, from the ledger;
-    * the provider must confirm the cash it holds is at least what the ledger
-      would claim after the debit;
-    * if either cannot be established, nothing is posted and the transfer is
-      flagged. An unknown balance is never read as funded.
+    The ledger balance of the transfer's own collection account is recorded as
+    evidence, and it is what an operator reviews, but it is not sufficient on its
+    own either: it is our record, and the whole point of the conflict is that the
+    provider and our record disagree. A person decides, via
+    ``resolve_reconciliation``.
 
     No provider instruction is ever sent from here, so this cannot cause a second
-    payout: the money already moved, and all this does is make the books say so.
+    payout.
     """
-    cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
+    cycle = session.get(PayCycle, transfer.pay_cycle_id)
     if cycle is None:  # pragma: no cover - transfers always belong to a cycle
-        return False
-    provider = provider or get_payment_provider()
+        return transfer
 
     account = _collection_account(session, cycle)
     available_local = collection_service.collection_balance(session, account)
+    _flag_for_reconciliation(
+        session,
+        transfer,
+        reason=LATE_SUCCESS_REQUIRES_REVIEW,
+        available_local=available_local,
+    )
+    return transfer
 
-    provider_balance: int | None
-    provider_error: str | None = None
-    try:
-        provider_balance = provider.available_balance()
-    except Exception as exc:  # a provider outage is not an answer
-        provider_balance = None
-        provider_error = str(exc)[:200]
 
+def resolve_reconciliation(
+    session: Session,
+    transfer: Transfer,
+    *,
+    decision: str,
+    operator: str,
+    note: str,
+) -> Transfer:
+    """The explicit reconciliation step. Only a person reaches this.
+
+    ``decision="restore_commitment"`` books the payout the provider reported, which
+    debits the transfer's collection account. It is refused when that account
+    cannot cover the amount, because a debit the funds cannot support is exactly
+    the overdraw this whole path exists to prevent.
+
+    ``decision="leave_unresolved"`` records that the case was reviewed and is still
+    open. Nothing is posted.
+
+    Idempotent: resolving a transfer that is already settled changes nothing and
+    returns it unchanged, so a repeated call cannot post a second commitment.
+    """
+    if decision not in {"restore_commitment", "leave_unresolved"}:
+        raise ValidationError(
+            "decision must be 'restore_commitment' or 'leave_unresolved'"
+        )
+    if not operator.strip():
+        raise ValidationError("an operator must be named")
+
+    if transfer.status is not TransferStatus.RECONCILIATION_REQUIRED:
+        # Already settled or already written off: report, change nothing.
+        return transfer
+
+    if decision == "leave_unresolved":
+        detail = dict(transfer.reconciliation_detail or {})
+        detail["review"] = {
+            "decision": "left_unresolved",
+            "operator": operator,
+            "note": note,
+            "reviewed_at": datetime.now(UTC).isoformat(),
+        }
+        transfer.reconciliation_detail = detail
+        session.flush()
+        audit.record_audit(
+            session,
+            action="transfer.reconciliation_reviewed",
+            entity_type="transfer",
+            actor_user_id=transfer.user_id,
+            entity_id=transfer.id,
+            detail={"decision": "left_unresolved", "operator": operator, "note": note},
+        )
+        return transfer
+
+    cycle = session.get(PayCycle, transfer.pay_cycle_id)
+    if cycle is None:  # pragma: no cover
+        raise NotFound("pay cycle not found")
+    account = _collection_account(session, cycle)
+    available_local = collection_service.collection_balance(session, account)
     if available_local < transfer.amount_minor:
-        _flag_for_reconciliation(
-            session,
-            transfer,
-            reason=LOCAL_FUNDS_INSUFFICIENT,
-            available_local=available_local,
-            provider_balance=provider_balance,
-            provider_error=provider_error,
+        raise Conflict(
+            "the collection account cannot cover this commitment: "
+            f"holds {available_local} minor units, needs {transfer.amount_minor}"
         )
-        return False
 
-    if provider_balance is None:
-        _flag_for_reconciliation(
-            session,
-            transfer,
-            reason=BALANCE_UNAVAILABLE,
-            available_local=available_local,
-            provider_balance=None,
-            provider_error=provider_error,
-        )
-        return False
+    _recommit(session, transfer, cycle, operator=operator, note=note)
+    # The cycle's totals and status were computed while this payout was parked.
+    from app.services import execution_service  # local import: avoids a cycle
 
-    if provider_balance < available_local - transfer.amount_minor:
-        _flag_for_reconciliation(
-            session,
-            transfer,
-            reason=PROVIDER_FUNDS_INSUFFICIENT,
-            available_local=available_local,
-            provider_balance=provider_balance,
-            provider_error=provider_error,
-        )
-        return False
-
-    _recommit(session, transfer, cycle)
-    return True
+    execution_service.refresh_cycle_status(session, cycle)
+    return transfer
 
 
 def apply_result(
@@ -366,7 +414,6 @@ def apply_result(
     result: TransferResult,
     *,
     cycle: PayCycle | None = None,
-    provider: PaymentProvider | None = None,
 ) -> Transfer:
     """Apply a provider answer to a transfer and its ledger commitment."""
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
@@ -377,11 +424,11 @@ def apply_result(
 
     if result.outcome is TransferOutcome.SUCCESS:
         if transfer.reversal_transaction_id is not None:
-            # The funds were returned; booking this payout again needs the money
-            # to be verifiably there. If it is not, the transfer is parked.
-            if not restore_late_commitment(session, transfer, cycle, provider=provider):
-                return transfer
-        elif transfer.ledger_transaction_id is None:
+            # The funds were returned. Booking this payout again debits a
+            # collection account that no provider call can prove holds the money,
+            # so it is parked for an explicit decision instead.
+            return park_late_commitment(session, transfer)
+        if transfer.ledger_transaction_id is None:
             _post_commitment(session, transfer, cycle)
         transfer.status = TransferStatus.SUCCESS
         transfer.next_attempt_at = None
@@ -417,16 +464,6 @@ def apply_result(
 def _backoff(attempts: int) -> datetime:
     settings = get_settings()
     delay = settings.transfer_retry_backoff_seconds * max(attempts, 1)
-    return datetime.now(UTC) + timedelta(seconds=delay)
-
-
-def _reconciliation_backoff(attempts: int) -> datetime:
-    """Back off towards an hourly ceiling, because this retry pays nobody."""
-    settings = get_settings()
-    delay = min(
-        settings.transfer_retry_backoff_seconds * max(attempts, 1),
-        settings.reconciliation_max_backoff_seconds,
-    )
     return datetime.now(UTC) + timedelta(seconds=delay)
 
 
@@ -528,28 +565,6 @@ def due_transfers(session: Session, *, limit: int = 50) -> list[Transfer]:
     )
 
 
-def due_reconciliations(session: Session, *, limit: int = 50) -> list[Transfer]:
-    """Transfers parked for reconciliation whose retry is due.
-
-    Resolution only re-reads the funds position; it never sends an instruction,
-    so retrying it cannot produce a second payout.
-    """
-    now = datetime.now(UTC)
-    max_attempts = get_settings().reconciliation_max_attempts
-    return list(
-        session.scalars(
-            sa.select(Transfer)
-            .where(
-                Transfer.status == TransferStatus.RECONCILIATION_REQUIRED,
-                Transfer.reconciliation_attempts < max_attempts,
-                sa.or_(Transfer.next_attempt_at.is_(None), Transfer.next_attempt_at <= now),
-            )
-            .order_by(Transfer.created_at)
-            .limit(limit)
-        ).all()
-    )
-
-
 def list_transfers(session: Session, user_id: uuid.UUID, *, limit: int = 100) -> list[Transfer]:
     return list(
         session.scalars(
@@ -559,3 +574,33 @@ def list_transfers(session: Session, user_id: uuid.UUID, *, limit: int = 100) ->
             .limit(limit)
         ).all()
     )
+
+
+def get_transfer(session: Session, transfer_id: str) -> Transfer | None:
+    """Look a transfer up by id, refusing anything that is not a uuid."""
+    try:
+        identifier = uuid.UUID(str(transfer_id))
+    except (ValueError, AttributeError):
+        return None
+    return session.get(Transfer, identifier)
+
+
+def list_reconciliations(session: Session) -> list[dict]:
+    """Every parked transfer with the evidence an operator needs to decide."""
+    transfers = session.scalars(
+        sa.select(Transfer)
+        .where(Transfer.status == TransferStatus.RECONCILIATION_REQUIRED)
+        .order_by(Transfer.created_at)
+    ).all()
+    return [
+        {
+            "transfer_id": str(transfer.id),
+            "amount_minor": transfer.amount_minor,
+            "provider_reference": transfer.provider_reference,
+            "provider_transfer_code": transfer.provider_transfer_code,
+            "pay_cycle_id": str(transfer.pay_cycle_id),
+            "last_error": transfer.last_error,
+            "detail": transfer.reconciliation_detail,
+        }
+        for transfer in transfers
+    ]

@@ -10,6 +10,12 @@ rewritten and no existing value changes meaning.
 `transfer_status` is a VARCHAR with no check constraint (SQLAlchemy builds the
 enum as a string column), so the new member needs no type change beyond the
 width: `reconciliation_required` is 23 characters and the column held 16.
+
+The downgrade refuses to run while any transfer is parked for reconciliation.
+Rolling back would have to either truncate a financial status or drop the
+evidence of a payout nobody has accounted for, and both destroy history that a
+person still has to resolve. Refusing is the only option that keeps the record
+honest, so an operator resolves or explicitly abandons the open cases first.
 """
 
 from __future__ import annotations
@@ -36,23 +42,29 @@ def upgrade() -> None:
     )
     op.add_column(
         "transfers",
-        sa.Column("reconciliation_attempts", sa.Integer(), server_default="0", nullable=False),
-    )
-    op.add_column(
-        "transfers",
         sa.Column("reconciliation_detail", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
     )
 
 
 def downgrade() -> None:
+    # Never destroy reconciliation evidence. A parked transfer is money whose
+    # position nobody has established yet; dropping the columns would delete the
+    # only record of it and narrowing the status would have to invent an answer.
+    connection = op.get_bind()
+    parked = connection.execute(
+        sa.text(
+            "SELECT count(*) FROM transfers WHERE status = 'reconciliation_required'"
+        )
+    ).scalar_one()
+    if parked:
+        raise RuntimeError(
+            f"refusing to downgrade: {parked} transfer(s) are still parked for "
+            "reconciliation. Resolve them through the reconciliation endpoint "
+            "(POST /api/v1/internal/reconciliations/{id}) before rolling back, "
+            "because the downgrade would delete the evidence of an unaccounted payout."
+        )
+
     op.drop_column("transfers", "reconciliation_detail")
-    op.drop_column("transfers", "reconciliation_attempts")
-    # Any row parked for reconciliation is written off before the column narrows,
-    # because the narrower column cannot hold the value and silently truncating a
-    # financial status would be worse than refusing to book it.
-    op.execute(
-        "UPDATE transfers SET status = 'failed' WHERE status = 'reconciliation_required'"
-    )
     op.alter_column(
         "transfers",
         "status",

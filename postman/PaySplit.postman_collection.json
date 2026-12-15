@@ -1678,6 +1678,82 @@
             "description": ""
           },
           "response": []
+        },
+        {
+          "name": "GET Open Reconciliations",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Internal-Secret",
+                "value": "{{internal_job_secret}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/internal/reconciliations",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "internal",
+                "reconciliations"
+              ],
+              "query": []
+            },
+            "description": "Every transfer waiting for a person. Read-only."
+          },
+          "response": []
+        },
+        {
+          "name": "POST Decide Reconciliation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Internal-Secret",
+                "value": "{{internal_job_secret}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/internal/reconciliations/{transfer_id}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "internal",
+                "reconciliations",
+                "{transfer_id}"
+              ],
+              "query": []
+            },
+            "description": "Record a person's decision about a parked payout.\n\n``restore_commitment`` books the payout the provider reported, and is refused\nwhen the transfer's own collection account cannot cover it.\n``leave_unresolved`` records the review and changes nothing.\n\nRepeating a decision on a settled transfer returns it unchanged: this endpoint\ncannot post a second commitment.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"restore_commitment\",\n  \"operator\": \"<string>\",\n  \"note\": \"<string>\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
         }
       ]
     }
