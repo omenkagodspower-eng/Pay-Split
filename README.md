@@ -45,6 +45,7 @@ and roll back.
 | `docs/DEMO.md` | The 3–5 minute walkthrough and the questions it invites |
 | `docs/CREDENTIALS-SETUP.md` | Exactly how to create the sandbox keys and accounts |
 | `docs/STATUS-hours-30-40.md` | Checkpoint 4 report |
+| `docs/GIT-WORKFLOW.md` | Branch, PR and merge rules (mandatory from 15 Dec) |
 
 ### What is not verified
 
@@ -315,6 +316,16 @@ curl -s -X POST $BASE/api/v1/webhooks/paystack \
   -d '{"event":"charge.success","data":{"id":1,"reference":"sal-1","amount":4000000,
        "paid_at":"2026-12-15T09:00:00Z","dedicated_account":{"account_number":"9912345678"}}}'
 ```
+
+---
+
+## Contributing
+
+`main` is protected: every change arrives as a Pull Request from a task branch and is
+merged only after Lead Software Engineer review and CEO approval. The author of a PR does
+not merge it, and developers never bypass branch protection. Only the CEO may use the
+administrator bypass for an authorized final merge, after both approvals. See
+`docs/GIT-WORKFLOW.md`, and complete `.github/pull_request_template.md` for every PR.
 
 ---
 
