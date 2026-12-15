@@ -365,8 +365,12 @@ def resolve_reconciliation(
     if not operator.strip():
         raise ValidationError("an operator must be named")
 
+    # Lock the transfer row first, then the account. Always in that order, so two
+    # decisions can never deadlock, and a second decision on the same transfer sees
+    # the first one's committed status instead of acting on a stale copy.
+    session.refresh(transfer, with_for_update=True)
     if transfer.status is not TransferStatus.RECONCILIATION_REQUIRED:
-        # Already settled or already written off: report, change nothing.
+        # Already settled or already reviewed: report, change nothing.
         return transfer
 
     if decision == "leave_unresolved":
@@ -393,7 +397,12 @@ def resolve_reconciliation(
     if cycle is None:  # pragma: no cover
         raise NotFound("pay cycle not found")
     account = _collection_account(session, cycle)
-    available_local = collection_service.collection_balance(session, account)
+    # Lock the account before reading its balance, so the check and the posting are
+    # one serialised unit of work. Without this, two decisions on the same account
+    # both read the same balance, both pass, and the account overdraws.
+    account_id = collection_service.collection_ledger_account_id(account)
+    ledger.lock_account(session, account_id)
+    available_local = ledger.account_balance(session, account_id)
     if available_local < transfer.amount_minor:
         raise Conflict(
             "the collection account cannot cover this commitment: "

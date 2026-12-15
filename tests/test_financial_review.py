@@ -14,7 +14,7 @@ from app.models.enums import PayCycleStatus, TransactionKind, TransferStatus
 from app.models.ledger import LedgerTransaction
 from app.providers.base import TransferOutcome, TransferResult
 from app.services import execution_service, ledger, transfer_service
-from tests.conftest import INTERNAL_JOB_SECRET, fund_salary, signed_paystack_webhook
+from tests.conftest import RECONCILIATION_OPERATOR_TOKEN, fund_salary, signed_paystack_webhook
 
 
 def _setup(client, headers, make_beneficiary, percentage="100.00"):
@@ -99,10 +99,9 @@ def test_a_success_after_a_reversal_is_parked_until_a_person_decides(
     # A person confirms it, and only then do the books agree with the provider.
     response = client.post(
         f"/api/v1/internal/reconciliations/{transfer.id}",
-        headers={"X-Internal-Secret": INTERNAL_JOB_SECRET},
+        headers={"Authorization": f"Bearer {RECONCILIATION_OPERATOR_TOKEN}"},
         json={
             "decision": "restore_commitment",
-            "operator": "lead-engineer",
             "note": "provider statement shows the payout left the account",
         },
     )

@@ -71,6 +71,11 @@ class TransferReconciliationOut(BaseModel):
 
 
 class TransferReconciliationIn(BaseModel):
+    """No operator field: the name comes from the authenticated token.
+
+    Accepting a name here would let any caller attribute a financial decision to
+    somebody else.
+    """
+
     decision: Literal["restore_commitment", "leave_unresolved"]
-    operator: str = Field(min_length=2, max_length=120)
     note: str = Field(min_length=4, max_length=500)

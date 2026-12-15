@@ -23,6 +23,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
+from app.core.errors import Conflict
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import (
     EntryDirection,
@@ -32,11 +33,19 @@ from app.models.enums import (
 )
 from app.models.ledger import LedgerTransaction
 from app.models.ops import AuditLog
-from app.providers.base import TransferOutcome
+from app.providers.base import TransferOutcome, TransferResult
 from app.services import ledger, limits, scheduler, transfer_service
-from tests.conftest import INTERNAL_JOB_SECRET, fund_salary, signed_paystack_webhook
+from tests.conftest import (
+    INTERNAL_JOB_SECRET,
+    RECONCILIATION_OPERATOR,
+    RECONCILIATION_OPERATOR_TOKEN,
+    SECOND_OPERATOR_TOKEN,
+    fund_salary,
+    signed_paystack_webhook,
+)
 
 INTERNAL = {"X-Internal-Secret": INTERNAL_JOB_SECRET}
+OPERATOR = {"Authorization": f"Bearer {RECONCILIATION_OPERATOR_TOKEN}"}
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -270,10 +279,9 @@ def test_a_person_can_book_the_payout_once_the_case_is_reviewed(
 
     response = client.post(
         f"/api/v1/internal/reconciliations/{transfer.id}",
-        headers=INTERNAL,
+        headers=OPERATOR,
         json={
             "decision": "restore_commitment",
-            "operator": "lead-engineer",
             "note": "provider statement confirms the payout left the account",
         },
     )
@@ -282,7 +290,7 @@ def test_a_person_can_book_the_payout_once_the_case_is_reviewed(
     body = response.json()
     assert body["status"] == "success"
     assert body["changed"] is True
-    assert body["detail"]["resolution"]["operator"] == "lead-engineer"
+    assert body["detail"]["resolution"]["operator"] == RECONCILIATION_OPERATOR
     assert body["detail"]["resolution"]["reversal_transaction_id"] == reversal_id
     # The evidence survives the resolution.
     assert body["detail"]["conflicting_event"] == "success after reversal"
@@ -293,7 +301,7 @@ def test_a_person_can_book_the_payout_once_the_case_is_reviewed(
         sa.select(AuditLog).where(AuditLog.action == "transfer.reversal_conflict")
     )
     assert audit_row is not None
-    assert audit_row.detail["operator"] == "lead-engineer"
+    assert audit_row.detail["operator"] == RECONCILIATION_OPERATOR
 
 
 def test_the_same_decision_twice_posts_one_commitment(
@@ -306,15 +314,14 @@ def test_the_same_decision_twice_posts_one_commitment(
     transfer = _late_success(client, session, transfer)
     payload = {
         "decision": "restore_commitment",
-        "operator": "lead-engineer",
         "note": "confirmed against the provider statement",
     }
 
     first = client.post(
-        f"/api/v1/internal/reconciliations/{transfer.id}", headers=INTERNAL, json=payload
+        f"/api/v1/internal/reconciliations/{transfer.id}", headers=OPERATOR, json=payload
     )
     second = client.post(
-        f"/api/v1/internal/reconciliations/{transfer.id}", headers=INTERNAL, json=payload
+        f"/api/v1/internal/reconciliations/{transfer.id}", headers=OPERATOR, json=payload
     )
 
     assert first.status_code == 200, first.text
@@ -361,10 +368,9 @@ def test_booking_is_refused_when_the_collection_account_cannot_cover_it(
 
     response = client.post(
         f"/api/v1/internal/reconciliations/{transfer.id}",
-        headers=INTERNAL,
+        headers=OPERATOR,
         json={
             "decision": "restore_commitment",
-            "operator": "lead-engineer",
             "note": "reviewed",
         },
     )
@@ -388,10 +394,9 @@ def test_leaving_a_case_unresolved_posts_nothing_and_records_the_review(
 
     response = client.post(
         f"/api/v1/internal/reconciliations/{transfer.id}",
-        headers=INTERNAL,
+        headers=OPERATOR,
         json={
             "decision": "leave_unresolved",
-            "operator": "lead-engineer",
             "note": "provider statement not received yet",
         },
     )
@@ -404,7 +409,7 @@ def test_leaving_a_case_unresolved_posts_nothing_and_records_the_review(
     assert _balance(client, bvn_user) == 2_000_000
 
 
-def test_the_decision_endpoint_requires_the_internal_secret(
+def test_the_decision_endpoint_refuses_an_unauthenticated_caller(
     client, bvn_user, session, make_beneficiary, payment_provider
 ):
     account = _setup(client, bvn_user, make_beneficiary)
@@ -415,13 +420,109 @@ def test_the_decision_endpoint_requires_the_internal_secret(
 
     response = client.post(
         f"/api/v1/internal/reconciliations/{transfer.id}",
+        json={"decision": "restore_commitment", "note": "no credential supplied"},
+    )
+
+    assert response.status_code in (401, 403), response.text
+    assert _count(session, "recommit:") == 0
+
+
+def test_the_scheduler_secret_cannot_decide_a_reconciliation(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """Running work and declaring that money moved are different authorities."""
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+    transfer = _late_success(client, session, transfer)
+
+    # The job secret is valid for the tick, and it still cannot book a payout.
+    assert client.post("/api/v1/internal/jobs/tick", headers=INTERNAL).status_code == 200
+    response = client.post(
+        f"/api/v1/internal/reconciliations/{transfer.id}",
+        headers=INTERNAL,
+        json={"decision": "restore_commitment", "note": "cron tried to book it"},
+    )
+
+    assert response.status_code in (401, 403), response.text
+    assert _count(session, "recommit:") == 0
+
+
+def test_an_unknown_operator_token_is_refused(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+    transfer = _late_success(client, session, transfer)
+
+    response = client.post(
+        f"/api/v1/internal/reconciliations/{transfer.id}",
+        headers={"Authorization": "Bearer not-a-configured-token-at-all"},
+        json={"decision": "restore_commitment", "note": "guessing"},
+    )
+
+    assert response.status_code in (401, 403), response.text
+    assert _count(session, "recommit:") == 0
+
+
+def test_the_operator_identity_comes_from_the_token_not_the_request(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A second operator's decision is attributed to the second operator."""
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+    transfer = _late_success(client, session, transfer)
+
+    response = client.post(
+        f"/api/v1/internal/reconciliations/{transfer.id}",
+        headers={
+            "Authorization": f"Bearer {SECOND_OPERATOR_TOKEN}",
+            "X-Operator": RECONCILIATION_OPERATOR,  # ignored on purpose
+        },
         json={
             "decision": "restore_commitment",
-            "operator": "someone",
-            "note": "no secret supplied",
+            "note": "confirmed against the provider statement",
         },
     )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["detail"]["resolution"]["operator"] == "ceo"
+    session.expire_all()
+    audit_row = session.scalar(
+        sa.select(AuditLog).where(AuditLog.action == "transfer.reversal_conflict")
+    )
+    assert audit_row is not None
+    assert audit_row.detail["operator"] == "ceo"
+
+
+def test_an_unconfigured_deployment_refuses_reconciliation(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """No operators configured is a closed door, not an open one."""
+    from app.core.config import get_settings
+
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+    transfer = _late_success(client, session, transfer)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "reconciliation_operators", None, raising=False)
+
+    response = client.post(
+        f"/api/v1/internal/reconciliations/{transfer.id}",
+        headers=OPERATOR,
+        json={"decision": "restore_commitment", "note": "should be refused"},
+    )
+
     assert response.status_code in (401, 403), response.text
+    assert "not configured" in response.json()["message"]
     assert _count(session, "recommit:") == 0
 
 
@@ -434,7 +535,10 @@ def test_the_open_cases_are_listed_with_their_evidence(
     )
     transfer = _late_success(client, session, transfer)
 
-    response = client.get("/api/v1/internal/reconciliations", headers=INTERNAL)
+    unauthenticated = client.get("/api/v1/internal/reconciliations")
+    assert unauthenticated.status_code in (401, 403), unauthenticated.text
+
+    response = client.get("/api/v1/internal/reconciliations", headers=OPERATOR)
 
     assert response.status_code == 200, response.text
     rows = response.json()
@@ -566,3 +670,307 @@ def test_the_downgrade_runs_once_nothing_is_parked(tmp_path):
         assert revision == "0003_rate_limits"
     finally:
         server.cleanup()
+
+
+# --------------------------------------------------------------------------
+# Concurrency: two decisions must not spend the same money
+# --------------------------------------------------------------------------
+
+
+def _three_way_setup(client, headers, make_beneficiary, provider, session):
+    """One collection account, three parked transfers, funds for one of them.
+
+    ₦20,000 arrives and is split ₦6,000 / ₦6,000 / ₦8,000. Every payout fails, so
+    every commitment is reversed and the account holds ₦20,000 again. Every late
+    success parks its transfer. ₦10,000 then leaves for something else, leaving
+    ₦10,000 available: enough for exactly one ₦6,000 commitment, not two.
+    """
+    account = client.post("/api/v1/collection-account", headers=headers).json()
+    beneficiaries = [make_beneficiary(headers) for _ in range(3)]
+    amounts = [600_000, 600_000, 800_000]
+    rule = client.post(
+        "/api/v1/split-rules",
+        headers=headers,
+        json={
+            "name": "Concurrent reconciliation rule",
+            "mode": "fixed",
+            "activate": True,
+            "items": [
+                {
+                    "target_type": "beneficiary",
+                    "target_id": beneficiary["id"],
+                    "fixed_amount": f"{amount / 100:.2f}",
+                }
+                for beneficiary, amount in zip(beneficiaries, amounts, strict=True)
+            ],
+        },
+    )
+    assert rule.status_code == 201, rule.text
+
+    provider.unknown_next = 3
+    fund_salary(
+        client, account["account_number"], amount_kobo=2_000_000, reference="concurrent-1"
+    )
+    session.expire_all()
+    transfers = list(
+        session.scalars(sa.select(Transfer).order_by(Transfer.amount_minor)).all()
+    )
+    assert len(transfers) == 3
+
+    # Every payout fails, so every commitment is reversed.
+    for transfer in transfers:
+        transfer_service.apply_result(
+            session,
+            transfer,
+            TransferResult(
+                outcome=TransferOutcome.FAILED,
+                provider_reference=transfer.provider_reference,
+            ),
+        )
+    session.commit()
+    session.expire_all()
+
+    # ... and every late success parks its transfer. Each event needs its own id:
+    # the same id twice is a duplicate delivery and only the first is handled.
+    for index, transfer in enumerate(session.scalars(sa.select(Transfer)).all()):
+        assert transfer.reversal_transaction_id is not None
+        signed_paystack_webhook(
+            client,
+            {
+                "event": "transfer.success",
+                "data": {"id": 3001 + index, "reference": transfer.provider_reference},
+            },
+        )
+    session.expire_all()
+    transfers = list(
+        session.scalars(sa.select(Transfer).order_by(Transfer.amount_minor)).all()
+    )
+    assert all(t.status is TransferStatus.RECONCILIATION_REQUIRED for t in transfers)
+    assert _balance(client, headers) == 2_000_000
+
+    # ₦10,000 leaves the account for something else.
+    cycle = session.get(PayCycle, transfers[0].pay_cycle_id)
+    ledger.post_transaction(
+        session,
+        kind=TransactionKind.SPLIT_DISBURSEMENT,
+        reference="unrelated-outflow-concurrent",
+        idempotency_key="unrelated-outflow-concurrent",
+        description="funds left for another payout",
+        postings=[
+            ledger.Posting(
+                account_id=transfer_service._collection_account_id(session, cycle),
+                direction=EntryDirection.DEBIT,
+                amount_minor=1_000_000,
+            ),
+            ledger.Posting(
+                account_id=ledger.get_or_create_system_account(
+                    session, ledger.SUSPENSE_CODE, LedgerAccountKind.SUSPENSE
+                ).id,
+                direction=EntryDirection.CREDIT,
+                amount_minor=1_000_000,
+            ),
+        ],
+    )
+    session.commit()
+    assert _balance(client, headers) == 1_000_000
+
+    sixes = [t for t in transfers if t.amount_minor == 600_000]
+    assert len(sixes) == 2
+    return account, sixes, transfers
+
+
+def _resolve_in_new_session(transfer_id, *, wait_for=None, signal=None, hold=None):
+    """Run one decision in its own session and transaction, as a request would."""
+    from app.db.session import get_session_factory
+
+    db = get_session_factory()()
+    try:
+        if wait_for is not None:
+            wait_for.wait(timeout=10)
+        transfer = db.get(Transfer, transfer_id)
+        result = transfer_service.resolve_reconciliation(
+            db,
+            transfer,
+            decision="restore_commitment",
+            operator=RECONCILIATION_OPERATOR,
+            note="concurrent decision under test",
+        )
+        if signal is not None:
+            signal.set()
+        if hold is not None:
+            hold.wait(timeout=10)
+        db.commit()
+        return str(result.status)
+    except BaseException as exc:  # noqa: BLE001 - asserted by the caller
+        db.rollback()
+        return exc
+    finally:
+        db.close()
+
+
+def test_two_decisions_on_one_account_cannot_both_spend_the_same_balance(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The blocking review item, proved against two real transactions.
+
+    Both transfers belong to the same collection account and both are parked for
+    ₦6,000 while ₦10,000 is available. If the balance check and the posting were not
+    one protected unit, both would pass their check and the account would go to
+    minus ₦2,000. Exactly one may succeed.
+    """
+    _, (first, second), _ = _three_way_setup(
+        client, bvn_user, make_beneficiary, payment_provider, session
+    )
+
+    import threading
+
+    barrier = threading.Barrier(2)
+    outcomes: list = []
+
+    def decide(transfer_id):
+        outcomes.append(_resolve_in_new_session(transfer_id, wait_for=barrier))
+
+    threads = [
+        threading.Thread(target=decide, args=(str(first.id),)),
+        threading.Thread(target=decide, args=(str(second.id),)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    successes = [o for o in outcomes if o == "success"]
+    refusals = [o for o in outcomes if isinstance(o, Conflict)]
+    assert len(successes) == 1, outcomes
+    assert len(refusals) == 1, outcomes
+
+    session.expire_all()
+    assert _balance(client, bvn_user) == 400_000
+    assert _count(session, "recommit:") == 1
+    assert ledger.assert_book_balanced(session) is None
+
+
+def test_a_second_decision_waits_for_the_first_and_then_sees_the_new_balance(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """Deterministic proof of serialisation, not just of the outcome.
+
+    The first decision holds the account lock across its balance read and its
+    posting. The second must block on that lock, and when it is released it must
+    read the *new* balance. A check-then-post without the lock would let the second
+    through with the balance it saw before the first one committed.
+    """
+    import threading
+    import time
+
+    _, (first, second), _ = _three_way_setup(
+        client, bvn_user, make_beneficiary, payment_provider, session
+    )
+
+    locked = threading.Event()
+    release = threading.Event()
+    result: dict = {}
+
+    def holder():
+        result["holder"] = _resolve_in_new_session(
+            str(first.id), signal=locked, hold=release
+        )
+
+    holder_thread = threading.Thread(target=holder)
+    holder_thread.start()
+    assert locked.wait(timeout=10), "the first decision never acquired the lock"
+
+    started = time.monotonic()
+    contender = _resolve_in_new_session(str(second.id))
+    waited = time.monotonic() - started
+
+    release.set()
+    holder_thread.join(timeout=30)
+
+    assert result["holder"] == "success", result
+    assert isinstance(contender, Conflict), contender
+    assert "cannot cover" in contender.message
+    # It waited for the holder rather than reading around it.
+    assert waited >= 0.05, waited
+
+    session.expire_all()
+    assert _balance(client, bvn_user) == 400_000
+    assert _count(session, "recommit:") == 1
+
+
+def test_three_decisions_at_once_never_overdraw_the_account(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """All three parked transfers race. One may win; the account never goes below zero."""
+    import threading
+
+    _, _, transfers = _three_way_setup(
+        client, bvn_user, make_beneficiary, payment_provider, session
+    )
+
+    barrier = threading.Barrier(len(transfers))
+    outcomes: list = []
+
+    def decide(transfer_id):
+        outcomes.append(_resolve_in_new_session(transfer_id, wait_for=barrier))
+
+    threads = [
+        threading.Thread(target=decide, args=(str(t.id),)) for t in transfers
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    successes = [o for o in outcomes if o == "success"]
+    refusals = [o for o in outcomes if isinstance(o, Conflict)]
+    assert len(successes) == 1, outcomes
+    assert len(refusals) == 2, outcomes
+
+    session.expire_all()
+    winners = [
+        t
+        for t in session.scalars(sa.select(Transfer)).all()
+        if t.status is TransferStatus.SUCCESS
+    ]
+    # Exactly one payout is booked, and the balance is what is left after it. The
+    # ₦8,000 transfer is affordable too, so which one wins is a race; that only one
+    # wins, and that the account never goes below zero, is the guarantee.
+    assert len(winners) == 1, winners
+    balance = _balance(client, bvn_user)
+    assert balance == 1_000_000 - winners[0].amount_minor
+    assert balance >= 0
+    assert _count(session, "recommit:") == 1
+
+
+def test_the_same_transfer_decided_twice_at_once_posts_one_commitment(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """Idempotency has to hold when the repeats arrive together, not in sequence."""
+    import threading
+
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+    transfer = _late_success(client, session, transfer)
+
+    barrier = threading.Barrier(2)
+    outcomes: list = []
+
+    def decide(transfer_id):
+        outcomes.append(_resolve_in_new_session(transfer_id, wait_for=barrier))
+
+    threads = [
+        threading.Thread(target=decide, args=(str(transfer.id),)) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert outcomes == ["success", "success"], outcomes
+    session.expire_all()
+    assert _count(session, "recommit:") == 1
+    assert _balance(client, bvn_user) == 0
+    assert ledger.assert_book_balanced(session) is None

@@ -20,6 +20,15 @@ is backed by a test that fails if the behaviour regresses.
 | I10 | An unverified user is never paid out | limits checked before the first posting | `test_unverified_user_salary_is_not_disbursed` |
 | I11 | `pending` is never reported as paid | cycle status requires every transfer to settle | `test_pending_is_never_treated_as_paid` |
 
+**I13. A reconciliation decision is one serialised unit of work.** The balance check
+and the posting hold a row lock on the transfer and then on its collection account, so two
+decisions cannot both read the same balance and both spend it. No application-level check
+is relied on: the database enforces it, and a test with two real transactions proves the
+second decision blocks, re-reads the new balance and is refused. Tests:
+`test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
+`test_a_second_decision_waits_for_the_first_and_then_sees_the_new_balance`,
+`test_three_decisions_at_once_never_overdraw_the_account`.
+
 **I12. A late success is never booked automatically.** A payout the provider says succeeded
 after the funds were returned is parked as `reconciliation_required` with the evidence
 attached. Only an explicit, audited reconciliation decision can book it, and only when the
@@ -103,13 +112,18 @@ POST /api/v1/internal/reconciliations/{transfer_id}
 
 `restore_commitment` posts the recommit that makes the books agree with the provider. It is
 refused (409) when the transfer's own collection account cannot cover the amount, because a
-debit the funds cannot support is the overdraw this path exists to prevent.
+debit the funds cannot support is the overdraw this path exists to prevent. The check and the
+posting take a row lock on the transfer and then on that account, so two decisions arriving
+together are serialised by the database and the second one sees the reduced balance.
 `leave_unresolved` records the review and changes nothing. Both are idempotent: repeating a
 decision on a settled transfer returns it unchanged and posts nothing. Both are audited with
 the operator and note, and the original evidence is kept and extended, never deleted.
 
-The endpoint requires the existing internal secret. It is not a user route, and there is no
-path from a webhook to a booking.
+Authorization is separate from the scheduler's. The cron tick holds `INTERNAL_JOB_SECRET`
+and may run work; it may not decide that money moved. A reconciliation needs a bearer token
+from `RECONCILIATION_OPERATORS`, and the operator name recorded in the audit trail is the
+one that token authenticates, never a name supplied in the request. Either endpoint is a
+user route. There is no path from a webhook to a booking.
 
 Tests: `tests/test_late_success_reconciliation.py`, including the regression review asked
 for: unrelated merchant funds cannot trigger a restoration.

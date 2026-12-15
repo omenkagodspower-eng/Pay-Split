@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.errors import Conflict, ValidationError
+from app.core.errors import Conflict, NotFound, ValidationError
 from app.models.enums import (
     EntryDirection,
     LedgerAccountKind,
@@ -153,6 +153,26 @@ def post_transaction(
         )
     session.flush()
     return transaction
+
+
+def lock_account(session: Session, account_id: uuid.UUID) -> None:
+    """Take a row lock on one account for the rest of the transaction.
+
+    Balances are derived from entries, so a plain read cannot stop a second
+    transaction from reading the same balance and then posting against it: both
+    would see enough money and the account would overdraw. Locking the account row
+    first makes the read and the posting one serialised unit of work, because the
+    next transaction blocks here until this one commits and then re-reads the
+    balance it now sees.
+
+    The lock is released by commit or rollback. It is deliberately per account, so
+    two payouts from different accounts never wait on each other.
+    """
+    locked = session.execute(
+        sa.select(LedgerAccount.id).where(LedgerAccount.id == account_id).with_for_update()
+    ).first()
+    if locked is None:  # pragma: no cover - accounts are created with their owner
+        raise NotFound("ledger account not found")
 
 
 def account_balance(session: Session, account_id: uuid.UUID) -> int:

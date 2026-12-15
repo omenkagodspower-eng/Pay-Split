@@ -49,6 +49,13 @@ class Settings(BaseSettings):
 
     internal_job_secret: str | None = None
 
+    # Who may make a reconciliation decision. A comma-separated list of
+    # `name:token` pairs, so the identity comes from the credential the caller
+    # holds rather than from a name they typed. Separate from
+    # INTERNAL_JOB_SECRET on purpose: the cron tick may run work, but it may not
+    # decide that money moved.
+    reconciliation_operators: str | None = None
+
     # Payout retry policy. A transfer is retried only after its outcome has been
     # verified, and always under the same provider reference.
     transfer_max_attempts: int = 3
@@ -88,6 +95,21 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env == "production"
 
+    @property
+    def reconciliation_operator_tokens(self) -> dict[str, str]:
+        """Parse RECONCILIATION_OPERATORS into {operator name: token}.
+
+        A malformed entry is dropped rather than guessed at, so a typo locks the
+        endpoint instead of quietly widening it.
+        """
+        tokens: dict[str, str] = {}
+        for entry in (self.reconciliation_operators or "").split(","):
+            name, _, token = entry.partition(":")
+            name, token = name.strip(), token.strip()
+            if len(name) >= 2 and len(token) >= 24:
+                tokens[name] = token
+        return tokens
+
     def require_live_providers(self) -> None:
         """Fail fast when live mode is requested without the keys it needs."""
         if self.provider_mode != "live":
@@ -109,6 +131,11 @@ class Settings(BaseSettings):
             )
         if not self.internal_job_secret:
             raise RuntimeError("PROVIDER_MODE=live requires INTERNAL_JOB_SECRET")
+        if not self.reconciliation_operator_tokens:
+            raise RuntimeError(
+                "PROVIDER_MODE=live requires RECONCILIATION_OPERATORS "
+                "(at least one name:token pair)"
+            )
 
 
 @lru_cache
