@@ -76,6 +76,39 @@ Dojah dashboard → webhook URL:
 https://<service>.onrender.com/api/v1/webhooks/dojah
 ```
 
+### 5. Preflight before you trust it
+
+```bash
+python scripts/preflight.py
+```
+
+Run it in the deployed environment, or locally with the production environment loaded.
+It checks that the required variables are present and are not placeholders, that the
+database connects, that the revision chain has a single head, that the database is at the
+revision the code expects, and that every table the application needs exists. It prints
+`PASS` or `FAIL` per check and exits non-zero if anything failed.
+
+A database that is behind the code is reported with both revisions, which is the failure
+that actually happens on a deploy:
+
+```
+[FAIL] migration head: database is at 0002_execution, code expects 0003_rate_limits: run 'alembic upgrade head'
+```
+
+A branched revision chain is reported separately, because Alembic refuses to upgrade one
+without a merge revision.
+
+It prints no secret values: only whether a value is present, how long it is, and whether
+it looks like a placeholder. That means the output is safe to paste into an issue, a
+deployment log or a message to whoever holds the credentials.
+
+Two things it deliberately cannot tell you:
+
+* it does not verify any provider, because that needs a real sandbox request and its
+  callback;
+* a pass means the environment is *ready*, not that the application has been observed
+  serving traffic.
+
 ## Free-tier behaviour and what it means
 
 | Behaviour | Consequence | Mitigation |
@@ -139,7 +172,8 @@ first payment.
 | Item | State |
 |---|---|
 | Dockerfile, start script, blueprint | Ready |
-| Migrations `0001`–`0003` | Apply and roll back cleanly |
+| Migrations `0001`–`0004` | Apply and roll back cleanly |
+| Preflight script | `scripts/preflight.py`, tested against a freshly migrated database |
 | Health and readiness | Implemented and tested |
 | Scheduler cron | Ready, needs two repository secrets |
 | Live deployment | **Blocked: no Render or Neon account, no sandbox keys** |
