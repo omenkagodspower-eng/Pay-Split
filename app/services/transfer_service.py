@@ -88,6 +88,39 @@ LATE_SUCCESS_REQUIRES_REVIEW = "late_success_requires_review"
 LOCAL_FUNDS_INSUFFICIENT = "insufficient_local_funds"
 
 
+# A transfer in one of these states is finished with: no attempt may be sent, and a
+# stale copy of it must never be able to move it back into a sendable state.
+SETTLED_STATUSES = frozenset(
+    {
+        TransferStatus.SUCCESS,
+        TransferStatus.FAILED,
+        TransferStatus.REVERSED,
+        TransferStatus.RECONCILIATION_REQUIRED,
+    }
+)
+
+
+def lock_transfer(session: Session, transfer: Transfer) -> Transfer:
+    """Take the transfer row lock, first in the documented lock order.
+
+    Every money path takes locks in the order cycle, transfer, collection account,
+    wallet. The transfer is always first among the rows a retry and a decision can
+    both want, because the account lock is what they compete for second: a retry
+    that locked the account before its own transfer row would invert the order
+    against a reconciliation decision, and two such transactions could deadlock.
+
+    Pending changes are flushed first, because a refresh would otherwise discard
+    them rather than lock against the row as it will be written.
+    """
+    session.flush()
+    session.refresh(transfer, with_for_update=True)
+    return transfer
+
+
+def _is_sendable(transfer: Transfer) -> bool:
+    return transfer.status in (TransferStatus.PENDING, TransferStatus.PROCESSING)
+
+
 def _attempt_suffix(transfer: Transfer) -> str:
     """Distinguish the postings of one attempt from the next.
 
@@ -451,10 +484,22 @@ def apply_result(
     result: TransferResult,
     *,
     cycle: PayCycle | None = None,
+    from_verification: bool = False,
 ) -> Transfer:
-    """Apply a provider answer to a transfer and its ledger commitment."""
+    """Apply a provider answer to a transfer and its ledger commitment.
+
+    ``from_verification`` marks an answer that was fetched without a lock held. The
+    transfer is re-read under its row lock first, and an answer gathered from a
+    stale read never overwrites a row another transaction has since settled or
+    parked: that is how a verification in flight would otherwise undo a
+    reconciliation flag.
+    """
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
     assert cycle is not None
+    if from_verification:
+        lock_transfer(session, transfer)
+        if transfer.status in SETTLED_STATUSES:
+            return transfer
 
     if result.provider_transfer_code:
         transfer.provider_transfer_code = result.provider_transfer_code
@@ -504,15 +549,27 @@ def _backoff(attempts: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=delay)
 
 
-def _reserve_for_retry(session: Session, transfer: Transfer, cycle: PayCycle) -> bool:
+def _reserve_for_retry(
+    session: Session, transfer: Transfer, cycle: PayCycle
+) -> str:
     """Re-take funds a previous attempt returned, before sending again.
 
-    Returns False when the account cannot cover the payout, in which case the
-    transfer is scheduled for another try and no provider call is made.
+    Returns ``"already"`` when the funds are still reserved from the first attempt,
+    ``"reserved"`` when they were taken again, ``"unfunded"`` when the account
+    cannot cover the payout and ``"ineligible"`` when another transaction settled
+    or parked the transfer while this one was getting ready. Only ``"already"`` and
+    ``"reserved"`` allow a send.
+
+    The transfer row is locked before the account, never after it: that is the
+    documented order, and taking them the other way round is what a reconciliation
+    decision does in reverse.
     """
+    lock_transfer(session, transfer)
+    if transfer.status in SETTLED_STATUSES:
+        return "ineligible"
     if transfer.reversal_transaction_id is None:
         # Still reserved from the first attempt: nothing to take back.
-        return True
+        return "already"
 
     account_id = _collection_account_id(session, cycle)
     ledger.lock_account(session, account_id)
@@ -523,7 +580,7 @@ def _reserve_for_retry(session: Session, transfer: Transfer, cycle: PayCycle) ->
             f"funds for a retry are not available: {available} < {transfer.amount_minor}"
         )[:300]
         session.flush()
-        return False
+        return "unfunded"
 
     previous_reversal = transfer.reversal_transaction_id
     transfer.reversal_transaction_id = None
@@ -542,7 +599,7 @@ def _reserve_for_retry(session: Session, transfer: Transfer, cycle: PayCycle) ->
         },
     )
     session.flush()
-    return True
+    return "reserved"
 
 
 def dispatch(
@@ -562,13 +619,11 @@ def dispatch(
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
     assert cycle is not None
 
-    # A settled or written-off transfer is never sent again, whatever calls this.
-    if transfer.status in (
-        TransferStatus.SUCCESS,
-        TransferStatus.FAILED,
-        TransferStatus.REVERSED,
-        TransferStatus.RECONCILIATION_REQUIRED,
-    ):
+    # The copy this was called with may already be out of date: a webhook can have
+    # parked or settled the transfer since it was loaded. Lock the row and decide
+    # from what is committed, never from the caller's snapshot.
+    lock_transfer(session, transfer)
+    if transfer.status in SETTLED_STATUSES:
         return transfer
 
     from app.models.beneficiary import Beneficiary
@@ -581,16 +636,29 @@ def dispatch(
         return transfer
 
     if transfer.status is TransferStatus.PROCESSING:
+        # Verifying is a read. Release the transfer lock before the network call, so
+        # a webhook arriving for this transfer is not made to wait behind it, and
+        # re-check the state under the lock afterwards instead of assuming it held.
+        reference = transfer.provider_reference
+        session.commit()
         try:
-            verification = provider.verify_transfer(transfer.provider_reference)
+            verification = provider.verify_transfer(reference)
         except Exception as exc:
+            lock_transfer(session, transfer)
+            if transfer.status in SETTLED_STATUSES:
+                return transfer
             transfer.next_attempt_at = _backoff(transfer.attempts)
             transfer.last_error = f"verification unavailable: {str(exc)[:200]}"
             session.flush()
             return transfer
         if verification.outcome is not TransferOutcome.FAILED:
-            return apply_result(session, transfer, verification, cycle=cycle)
+            return apply_result(
+                session, transfer, verification, cycle=cycle, from_verification=True
+            )
         # The provider has no record of it, so sending again cannot double-pay.
+        lock_transfer(session, transfer)
+        if transfer.status in SETTLED_STATUSES:
+            return transfer
         transfer.status = TransferStatus.PENDING
 
     transfer.attempts += 1
@@ -599,15 +667,25 @@ def dispatch(
     # attempt returned them on failure; taking them back happens under the same
     # account lock the execution path uses, and if the money is no longer there the
     # attempt is not sent at all rather than sent unreserved.
-    re_reserved = transfer.reversal_transaction_id is not None
-    if not _reserve_for_retry(session, transfer, cycle):
+    reservation = _reserve_for_retry(session, transfer, cycle)
+    if reservation in {"ineligible", "unfunded"}:
         return transfer
-    if re_reserved:
-        # Release the account lock before the network call. A provider that takes
-        # seconds would otherwise block this account's webhooks, including the
-        # reversal for this very transfer. The funds are committed, so nothing can
-        # spend them while the call is in flight.
-        session.commit()
+
+    # Release every lock before the network call, always: the transfer row and the
+    # collection account. A provider that takes seconds would otherwise block this
+    # transfer's webhook, including the reversal or late success for the very
+    # transfer being sent. The reservation is committed, so nothing can spend those
+    # funds while the call is in flight.
+    session.commit()
+    # Committing released the locks, so the state can have moved: another
+    # transaction may have parked the transfer while the reservation was being
+    # written. Read it again and refuse to send if it is no longer sendable. The
+    # send also reuses the same provider reference, so even a change that lands
+    # between this check and the call cannot pay the beneficiary twice: a provider
+    # returns its first answer for a repeated reference.
+    session.refresh(transfer)
+    if not _is_sendable(transfer):
+        return transfer
 
     try:
         result = provider.initiate_transfer(
@@ -630,8 +708,12 @@ def settle_by_reference(
     session: Session, reference: str, outcome: TransferOutcome, *, message: str | None = None
 ) -> Transfer:
     """Apply a provider webhook to the transfer it refers to."""
+    # Lock the transfer before anything else it touches, so a webhook and a retry
+    # cannot each act on their own stale copy of the same transfer row.
     transfer = session.scalar(
-        sa.select(Transfer).where(Transfer.provider_reference == reference)
+        sa.select(Transfer)
+        .where(Transfer.provider_reference == reference)
+        .with_for_update()
     )
     if transfer is None:
         raise NotFound("transfer not found")

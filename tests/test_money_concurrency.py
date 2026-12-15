@@ -169,6 +169,8 @@ def _execute_in_new_session(cycle_id: uuid.UUID):
     def call():
         db = get_session_factory()()
         try:
+            # A deadlock or an indefinite wait must fail the test, not hang it.
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
             report = execution_service.execute_cycle(db, cycle_id)
             db.commit()
             return report.status
@@ -182,6 +184,7 @@ def _decide_in_new_session(transfer_id: uuid.UUID, operator: str):
     def call():
         db = get_session_factory()()
         try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
             transfer = db.get(Transfer, transfer_id)
             assert transfer is not None
             transfer_service.resolve_reconciliation(
@@ -546,3 +549,230 @@ def test_no_account_lock_is_held_while_a_retry_is_sent(
     assert probe.lock_free == [True], "the account lock was held across the retry's send"
     session.expire_all()
     assert session.scalar(sa.select(Transfer)).status is TransferStatus.SUCCESS
+
+
+# --------------------------------------------------------------------------
+# retry activity against a decision or a late-success webhook
+# --------------------------------------------------------------------------
+
+
+def _retry_in_new_session(transfer_id: uuid.UUID):
+    """Retry one transfer in its own session, the way the scheduler would."""
+
+    def call():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            transfer = db.get(Transfer, transfer_id)
+            assert transfer is not None
+            transfer_service.dispatch(db, transfer)
+            db.commit()
+            return transfer.status.value
+        finally:
+            db.close()
+
+    return call
+
+
+def _failed_once_transfer(client, session, provider, account_number, *, amount=2_000_000):
+    """A payout that failed, returned its funds, and is waiting for another attempt."""
+    provider.fail_next = 1
+    fund_salary(client, account_number, amount_kobo=amount, reference="retry-1")
+    session.expire_all()
+    transfer = session.scalar(sa.select(Transfer))
+    assert transfer is not None
+    assert transfer.reversal_transaction_id is not None
+    assert transfer.status is TransferStatus.PENDING
+    return transfer
+
+
+def test_a_retry_takes_the_transfer_lock_before_the_account_lock(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """The documented order is transfer, then collection account. Prove it here.
+
+    Taking them the other way round is what a reconciliation decision does in
+    reverse, and two transactions that disagree about the order can deadlock. An
+    ordering assertion is the only way to pin the order itself rather than its
+    happy-path outcome.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+
+    order: list[str] = []
+    real_lock_transfer = transfer_service.lock_transfer
+    real_lock_account = ledger.lock_account
+
+    def spy_transfer(db, row):
+        order.append("transfer")
+        return real_lock_transfer(db, row)
+
+    def spy_account(db, account_id):
+        order.append("account")
+        return real_lock_account(db, account_id)
+
+    monkeypatch.setattr(transfer_service, "lock_transfer", spy_transfer)
+    monkeypatch.setattr(ledger, "lock_account", spy_account)
+
+    # The reservation itself is where the order is decided, so it is called on its
+    # own: going through dispatch() would hide an inversion behind the lock that
+    # dispatch takes first.
+    cycle = session.get(PayCycle, transfer.pay_cycle_id)
+    assert cycle is not None
+    outcome = transfer_service._reserve_for_retry(session, transfer, cycle)
+    session.commit()
+
+    assert outcome == "reserved", outcome
+    assert order == ["transfer", "account"], order
+
+
+def test_a_retry_and_a_decision_on_the_same_transfer_do_not_deadlock(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The two paths that both want this transfer and then its account, at once."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    parked = _parked_transfer(client, session, payment_provider, account["account_number"])
+    assert parked.status is TransferStatus.RECONCILIATION_REQUIRED
+    assert _balance(client, bvn_user) == 2_000_000
+
+    results, errors = _in_threads(
+        [
+            _decide_in_new_session(parked.id, "lead-engineer"),
+            _retry_in_new_session(parked.id),
+        ]
+    )
+    # A deadlock would surface here as a database error, not as a wrong number.
+    assert errors == [None, None], errors
+
+    session.expire_all()
+    settled = session.get(Transfer, parked.id)
+    assert settled is not None
+    assert settled.status is TransferStatus.SUCCESS, (settled.status, results)
+
+    # Exactly one debit stands against the account: the payout is booked once, not
+    # once by the decision and again by the retry.
+    assert _balance(client, bvn_user) == 0
+    ledger.assert_book_balanced(session)
+    assert settled.reversal_transaction_id is None
+
+
+def test_a_parked_transfer_is_never_dispatched_from_a_stale_copy(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A caller holding an out-of-date row cannot send a transfer that is parked."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    transfer_id = transfer.id
+
+    # The caller's copy says "pending, retryable".
+    assert transfer.status is TransferStatus.PENDING
+
+    # Another transaction parks it, the way a late-success webhook does.
+    other = get_session_factory()()
+    try:
+        row = other.get(Transfer, transfer_id)
+        assert row is not None
+        other.refresh(row, with_for_update=True)
+        transfer_service.park_late_commitment(other, row)
+        other.commit()
+    finally:
+        other.close()
+
+    calls_before = len(payment_provider.initiate_calls)
+    transfer_service.dispatch(session, transfer)
+    session.commit()
+
+    assert len(payment_provider.initiate_calls) == calls_before, "a parked transfer was sent"
+    session.expire_all()
+    still_parked = session.get(Transfer, transfer_id)
+    assert still_parked is not None
+    assert still_parked.status is TransferStatus.RECONCILIATION_REQUIRED
+    # Parked means the funds are back on the account and nothing is held.
+    assert _balance(client, bvn_user) == 2_000_000
+    ledger.assert_book_balanced(session)
+
+
+def test_a_parked_transfer_is_not_due_for_a_retry(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The scheduler's own query must not offer a parked transfer to a worker."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    parked = _parked_transfer(client, session, payment_provider, account["account_number"])
+    session.expire_all()
+    due = transfer_service.due_transfers(session)
+    assert parked.id not in [row.id for row in due]
+
+
+def test_a_retry_racing_a_late_success_webhook_never_double_reserves(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A retry and a late success for the same payout, released together.
+
+    Whatever the interleaving, one of two things must hold: the payout is booked
+    once with the funds held, or it is parked with the funds back on the account.
+    A live reservation *and* a parked transfer would mean the money is counted
+    twice, and that is what this asserts cannot happen.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    transfer_id = transfer.id
+
+    # The provider's answer for this reference is now "success", so a retry that
+    # does go out is answered with success rather than being refused.
+    payment_provider.settle(reference, TransferOutcome.SUCCESS)
+
+    def webhook():
+        signed_paystack_webhook(
+            client,
+            {"event": "transfer.success", "data": {"id": 5001, "reference": reference}},
+        )
+        return "webhook"
+
+    results, errors = _in_threads([_retry_in_new_session(transfer_id), webhook])
+    assert errors == [None, None], errors
+
+    session.expire_all()
+    settled = session.get(Transfer, transfer_id)
+    assert settled is not None
+    balance = _balance(client, bvn_user)
+    assert balance >= 0
+    ledger.assert_book_balanced(session)
+
+    if settled.status is TransferStatus.RECONCILIATION_REQUIRED:
+        # Parked: nothing is held, so the whole salary is still on the account.
+        assert balance == 2_000_000, (balance, results)
+    else:
+        assert settled.status is TransferStatus.SUCCESS, (settled.status, results)
+        assert balance == 0, (balance, results)
+        assert settled.reversal_transaction_id is None
