@@ -25,12 +25,17 @@ Everything from here is on a branch.
 
 **What this dossier is now.** Review asked for this record to be corrected once the
 late-success defect was fixed properly. That fix is **PR #3**
-(`fix/late-success-reconciliation`, commit `e789391`), which is **open and unmerged**:
+(`fix/late-success-reconciliation`, head `9a9da31`), which is **open and unmerged**:
 `main` is still `8a89bf8`. This dossier therefore describes two things separately and never
 blends them:
 
 * what `main` at `8a89bf8` does (sections 1 to 7, unchanged by PR #3);
 * what PR #3 changes, and which claims in this dossier it supersedes (section 10).
+
+PR #3's own evidence is in section 10: **208 passing** on real PostgreSQL 16 at 93% coverage,
+with its concurrency proof deliberately split into two groups that are not evidence for each
+other: **four** reconciliation-versus-reconciliation cases and **seven** money-movement cases.
+Nothing in PR #3 is merged, and no provider has been called.
 
 Where the two differ, the difference is stated rather than quietly overwritten.
 
@@ -67,7 +72,7 @@ also rejected the first attempt at checking it, which used Paystack's balance en
 that endpoint reports a **merchant-wide** balance, not one per dedicated account, so it can
 report another customer's cash as this customer's headroom.
 
-**What PR #3 does instead** (`e789391`, open and unmerged):
+**What PR #3 does instead** (`9a9da31`, open and unmerged):
 
 * Paystack exposes no per-dedicated-account balance, so the position cannot be established
   from provider data at all. `available_balance()` was therefore **removed** from the
@@ -356,8 +361,10 @@ Software Engineer review and CEO approval, in that order, per `docs/GIT-WORKFLOW
 
 ## 10. PR #3: measured results, and exactly what it supersedes
 
-Measured on `fix/late-success-reconciliation` at `435d463`, on real PostgreSQL 16. These
-numbers are **not** `main`'s, and `main` has not moved.
+Measured on `fix/late-success-reconciliation`, on real PostgreSQL 16. The numbers below were
+run at `435d463`, which is the code under review; the head is `9a9da31` and its only
+difference is the documentation commit on top (`docs/FINANCIAL-REVIEW.md`). These numbers are
+**not** `main`'s, and `main` has not moved: it is still `8a89bf8`.
 
 ```
 $ python -m ruff check .
@@ -394,9 +401,10 @@ Four review rounds changed PR #3 after the first version, and this record follow
 
 * **Concurrency, decisions only.** The first lock covered reconciliation alone: the balance
   check and the posting hold a row lock on the transfer and then on its collection account,
-  so two decisions cannot both spend the same money. Two of the four
-  reconciliation-versus-reconciliation tests were confirmed to fail with the lock removed,
-  which is the only way to know they test the lock rather than the outcome.
+  so two decisions cannot both spend the same money. Three of the four
+  reconciliation-versus-reconciliation tests were confirmed to fail with the lock removed
+  (the fourth pins idempotency, which does not depend on it), and that falsification is the
+  only way to know a test exercises the lock rather than merely the outcome.
 * **Authority.** Reconciliation no longer accepts `X-Internal-Secret`, and no longer takes
   an operator name from the request. It requires a bearer token from
   `RECONCILIATION_OPERATORS`, and the audit trail records the identity that token
