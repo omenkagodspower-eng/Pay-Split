@@ -866,6 +866,10 @@ def dispatch(
         transfer.status = TransferStatus.FAILED
         transfer.last_error = "beneficiary has no provider recipient code"
         session.flush()
+        # No provider call was made and this transfer is terminal, so the claim has
+        # nothing left to protect. Leaving it set would hold the row until the lease
+        # aged out for no reason, and put a token on a transfer nobody will send again.
+        _release_dispatch(session, transfer, claim_token)
         return transfer
 
     if transfer.status is TransferStatus.PROCESSING:
@@ -891,7 +895,10 @@ def dispatch(
             if transfer.status in SETTLED_STATUSES:
                 return transfer
             transfer.next_attempt_at = _backoff(transfer.attempts)
-            transfer.last_error = f"verification unavailable: {str(exc)[:200]}"
+            # Inconclusive covers both shapes: a call that never got an answer and an
+            # API-level rejection such as 401 or 429. Neither says whether the payout
+            # happened, so the transfer keeps its commitment and is verified again.
+            transfer.last_error = f"verification inconclusive: {str(exc)[:200]}"
             session.flush()
             return transfer
         if lease_lost:
@@ -900,7 +907,7 @@ def dispatch(
             # nothing; the answer stays readable through the provider's own record.
             return transfer
         if verification.outcome is not TransferOutcome.FAILED:
-            return apply_result(
+            applied = apply_result(
                 session,
                 transfer,
                 verification,
@@ -908,9 +915,20 @@ def dispatch(
                 from_verification=True,
                 expected_token=claim_token,
             )
+            # The answer is in, so this worker's attempt is over whether the transfer
+            # settled or is still processing. A claim left behind would block every
+            # other worker from verifying it again until the lease aged out, and on a
+            # settled transfer it would leave a token on a row nobody will dispatch.
+            # The release is conditional on the token, so a worker that lost the claim
+            # to a successor cannot clear the successor's.
+            _release_dispatch(session, applied, claim_token)
+            return applied
         # The provider has no record of it, so sending again cannot double-pay.
         lock_transfer(session, transfer)
         if transfer.status in SETTLED_STATUSES:
+            # A webhook settled it while the verification was in flight. Nothing more
+            # to send, and the claim is no longer protecting anything.
+            _release_dispatch(session, transfer, claim_token)
             return transfer
         transfer.status = TransferStatus.PENDING
 

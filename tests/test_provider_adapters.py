@@ -202,15 +202,86 @@ def test_an_unrelated_rejection_that_mentions_duplicate_is_still_failed():
     assert "storefront" in (result.message or "")
 
 
-def test_verify_of_unknown_reference_is_failed():
+def _verify_against(status: int, payload: dict) -> PaystackProvider:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"status": False, "message": "not found"})
+        return httpx.Response(status, json=payload)
 
-    result = _paystack(handler).verify_transfer("ref-unknown")
+    return _paystack(handler)
+
+
+def test_verify_of_a_confirmed_missing_transfer_is_failed():
+    """Paystack's documented answer for a reference it never received.
+
+    `GET /transfer/verify/:reference` for an unknown reference is HTTP 404 with
+    `{"status": false, "message": "Transfer not found"}`. That is the one rejection
+    that establishes the transfer does not exist, so it is the one that may be
+    reported as a failed verification.
+    """
+    provider = _verify_against(404, {"status": False, "message": "Transfer not found"})
+
+    result = provider.verify_transfer("ref-unknown")
+
     assert result.outcome is TransferOutcome.FAILED
+    assert "unknown reference" in (result.message or "")
+
+
+def test_a_structured_not_found_code_is_failed_without_reading_the_message():
+    provider = _verify_against(
+        404, {"status": False, "message": "request refused", "code": "transfer_not_found"}
+    )
+
+    assert provider.verify_transfer("ref-structured").outcome is TransferOutcome.FAILED
+
+
+def test_a_bare_404_does_not_prove_the_transfer_is_missing():
+    """A proxy, a renamed path and a wrong base URL all answer 404.
+
+    Reading one of those as "the payout never happened" would reverse a real
+    commitment and authorise a second attempt, so the body has to name the transfer
+    before a 404 means anything.
+    """
+    provider = _verify_against(404, {"status": False, "message": "invalid endpoint"})
+
+    with pytest.raises(ProviderRejected) as caught:
+        provider.verify_transfer("ref-bare-404")
+
+    assert caught.value.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (400, {"status": False, "message": "Invalid reference supplied"}),
+        (401, {"status": False, "message": "Invalid key"}),
+        (403, {"status": False, "message": "You cannot perform this action"}),
+        (429, {"status": False, "message": "Rate limit exceeded"}),
+    ],
+)
+def test_an_api_rejection_is_inconclusive_not_a_failed_transfer(status, payload):
+    """A refused call is a problem with the question, not an answer about the money.
+
+    Authentication, permission and throttling failures say nothing about whether the
+    payout left. Turning any of them into ``FAILED`` would reverse the ledger and let
+    the retry path send the money again.
+    """
+    provider = _verify_against(status, payload)
+
+    with pytest.raises(ProviderRejected) as caught:
+        provider.verify_transfer("ref-refused")
+
+    assert caught.value.status_code == status
+
+
+def test_a_5xx_verification_is_unavailable_not_failed():
+    provider = _verify_against(503, {"status": False, "message": "Service unavailable"})
+
+    with pytest.raises(ProviderUnavailable):
+        provider.verify_transfer("ref-503")
 
 
 def test_verify_propagates_transport_failure():
+    """A timeout is not evidence that the transfer failed: it is no answer at all."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out")
 

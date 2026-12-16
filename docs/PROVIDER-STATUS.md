@@ -36,8 +36,10 @@ Proves:
 * the request path, method, headers and body shape match the provider's documentation
   (bearer token for Paystack, raw secret in `Authorization` for Dojah, kobo amounts);
 * response mapping, including the cases that matter: `pending` and `otp` are not
-  success, `5xx` and timeouts are `unknown` not `failed`, `404` on verification means
-  the transfer does not exist;
+  success, `5xx` and timeouts are `unknown` not `failed`, and a verification `404` whose
+  body names the transfer (`{"status": false, "message": "Transfer not found"}`) means
+  the transfer does not exist. Every other rejection (400, 401, 403, 429, a bare `404`)
+  is inconclusive and is propagated, never reported as a failed transfer;
 * signature verification, including rejecting a re-serialised body and an uppercase
   digest.
 

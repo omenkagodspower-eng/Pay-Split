@@ -16,9 +16,12 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
+import pytest
 import sqlalchemy as sa
 
 from app.db.session import get_session_factory
+from app.models.beneficiary import Beneficiary
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import (
     EntryDirection,
@@ -29,6 +32,7 @@ from app.models.enums import (
 )
 from app.models.ops import AuditLog
 from app.providers.base import TransferOutcome, TransferResult
+from app.providers.paystack import PaystackProvider
 from app.services import collection_service, execution_service, ledger, transfer_service
 from tests.conftest import fund_salary, signed_paystack_webhook
 
@@ -1903,3 +1907,203 @@ def test_a_superseded_worker_cannot_apply_a_verification(
     assert after.status is TransferStatus.PROCESSING, after.status
     assert after.dispatch_claim_token == token_b, "the superseded worker cleared a live claim"
     ledger.assert_book_balanced(session)
+
+
+# --------------------------------------------------------------------------
+# an inconclusive verification is never a failed transfer, and never leaves
+# a claim behind
+# --------------------------------------------------------------------------
+
+
+def _processing_transfer(client, session, provider, account_number, *, amount=2_000_000):
+    """A payout the provider accepted as pending: committed, still processing."""
+    provider.pending_next = 1
+    fund_salary(client, account_number, amount_kobo=amount, reference="pending-1")
+    session.expire_all()
+    transfer = session.scalar(sa.select(Transfer))
+    assert transfer is not None
+    assert transfer.status is TransferStatus.PROCESSING
+    assert transfer.ledger_transaction_id is not None
+    return transfer
+
+
+class _RefusingPaystack:
+    """The real Paystack adapter, wired to a transport that refuses verification.
+
+    Driving the dispatch test through the adapter rather than a stub is the point:
+    the defect being guarded against lived in the adapter's classification, so a stub
+    that raises on its own would prove nothing about it.
+    """
+
+    def __init__(self, status: int, message: str) -> None:
+        self.status = status
+        self.message = message
+        self.requests: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append((request.method, request.url.path))
+        return httpx.Response(self.status, json={"status": False, "message": self.message})
+
+    def provider(self) -> PaystackProvider:
+        return PaystackProvider(
+            secret_key="unit-tests-only-not-a-key",
+            base_url="https://api.paystack.test",
+            webhook_secret="unit-tests-only-not-a-key",
+            client=httpx.Client(transport=httpx.MockTransport(self)),
+        )
+
+    @property
+    def sends(self) -> list[tuple[str, str]]:
+        """Any call that would move money."""
+        return [call for call in self.requests if call[0] == "POST"]
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(401, "Invalid key"), (429, "Rate limit exceeded")],
+)
+def test_an_inconclusive_verification_changes_no_money_and_releases_the_claim(
+    client, bvn_user, session, make_beneficiary, payment_provider, status, message
+):
+    """A refused verification is a question that could not be asked.
+
+    It must not send a second payout, must not reverse the commitment, must not mark
+    the transfer failed, and must not leave the claim held by an attempt that is over.
+    The transfer goes back in the queue for verification instead.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _processing_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    commitment = transfer.ledger_transaction_id
+    sends_before = len(
+        [call for call in payment_provider.initiate_calls if call["reference"] == reference]
+    )
+    balance_before = _balance(client, bvn_user)
+
+    refusing = _RefusingPaystack(status, message)
+    transfer_service.dispatch(session, transfer, provider=refusing.provider())
+    session.commit()
+    session.refresh(transfer)
+
+    sends_after = len(
+        [call for call in payment_provider.initiate_calls if call["reference"] == reference]
+    )
+    assert sends_after == sends_before, "an inconclusive verification sent another payout"
+    assert refusing.sends == [], "the retry path called the provider to move money"
+    assert refusing.requests == [("GET", f"/transfer/verify/{reference}")], refusing.requests
+
+    # The commitment stands: nothing reversed it and nothing was posted twice.
+    assert transfer.ledger_transaction_id == commitment
+    assert transfer.reversal_transaction_id is None
+    assert _balance(client, bvn_user) == balance_before
+
+    # Not failed, and the reason is on the record.
+    assert transfer.status is TransferStatus.PROCESSING
+    assert "verification inconclusive" in (transfer.last_error or "")
+    assert message in (transfer.last_error or "")
+
+    # The claim is free: this worker's attempt is over, and any worker may verify next.
+    assert transfer.dispatch_claim_token is None
+    assert transfer.dispatch_claimed_at is None
+    assert transfer.dispatch_claimed_by is None
+
+    # And the transfer comes back for verification rather than sitting idle.
+    assert transfer.next_attempt_at is not None
+    transfer.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+    session.commit()
+    assert transfer.id in {row.id for row in transfer_service.due_transfers(session)}
+    ledger.assert_book_balanced(session)
+
+
+def test_a_successful_verification_releases_the_claim_it_settled(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A settled transfer must not keep a dispatch token on the row."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _processing_transfer(client, session, payment_provider, account["account_number"])
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+
+    transfer_service.dispatch(session, transfer, provider=payment_provider)
+    session.commit()
+    session.refresh(transfer)
+
+    assert transfer.status is TransferStatus.SUCCESS
+    assert transfer.dispatch_claim_token is None
+    assert transfer.dispatch_claimed_at is None
+    assert transfer.dispatch_claimed_by is None
+    ledger.assert_book_balanced(session)
+
+
+def test_a_pending_verification_releases_the_claim_for_the_next_worker(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The answer arrived, so the claim has done its job even without a settlement.
+
+    Leaving it held would stop every other worker verifying this transfer until the
+    lease aged out, which is a stalled payout rather than a protected one.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _processing_transfer(client, session, payment_provider, account["account_number"])
+    before = len(payment_provider.verify_calls)
+
+    transfer_service.dispatch(session, transfer, provider=payment_provider)
+    session.commit()
+    session.refresh(transfer)
+
+    assert transfer.status is TransferStatus.PROCESSING
+    assert transfer.dispatch_claim_token is None
+    assert len(payment_provider.verify_calls) == before + 1
+
+    # The proof that no stale claim is left: the next worker verifies immediately
+    # instead of being turned away by a live claim it does not own.
+    transfer_service.dispatch(session, transfer, provider=payment_provider)
+    session.commit()
+    assert len(payment_provider.verify_calls) == before + 2
+
+
+def test_a_transfer_without_a_recipient_code_keeps_no_claim(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The terminal early return must give the claim back, not abandon it."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    record = session.get(Beneficiary, transfer.beneficiary_id)
+    assert record is not None
+    record.provider_recipient_code = None
+    session.commit()
+    sends_before = len(payment_provider.initiate_calls)
+
+    transfer_service.dispatch(session, transfer, provider=payment_provider)
+    session.commit()
+    session.refresh(transfer)
+
+    assert transfer.status is TransferStatus.FAILED
+    assert "recipient code" in (transfer.last_error or "")
+    assert len(payment_provider.initiate_calls) == sends_before
+    assert transfer.dispatch_claim_token is None
+    assert transfer.dispatch_claimed_at is None
+    assert transfer.dispatch_claimed_by is None

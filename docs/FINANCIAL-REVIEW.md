@@ -157,8 +157,14 @@ and calls `verify_transfer` with the same reference instead of sending again:
 * provider says success → settle;
 * provider says pending → keep waiting, verify again later;
 * provider says the reference does not exist → only then is it safe to re-send, under
-  the same reference;
-* verification itself fails → wait and verify again, never resend.
+  the same reference. That means HTTP `404` **and** a body naming the transfer
+  (`{"status": false, "message": "Transfer not found"}`); a structured not-found code
+  counts on its own. A bare `404` does not, because a proxy, a renamed path or a wrong
+  base URL all produce one;
+* verification itself fails → wait and verify again, never resend. `400`, `401`, `403`,
+  `429`, `5xx`, timeouts and an uncorroborated `404` all land here: they are problems
+  with the question, not answers about the money, so none of them reverses the
+  commitment or authorises another payout.
 
 `test_an_uncertain_transfer_is_verified_before_any_retry` asserts the initiate call
 count does not change while verification is attempted repeatedly.

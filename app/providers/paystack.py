@@ -85,6 +85,51 @@ def _is_duplicate_reference(exc: ProviderRejected) -> bool:
     return any(phrase in text for phrase in _DUPLICATE_MESSAGE_PHRASES)
 
 
+# Paystack answers a verify for a reference it never received with HTTP 404 and
+# ``{"status": false, "message": "Transfer not found"}``. That is the only rejection
+# that establishes the transfer does not exist. Every other rejection is a problem with
+# the request (a bad key, a rate limit, a malformed call), which says nothing about
+# whether the payout happened.
+_TRANSFER_NOT_FOUND_CODES = {
+    "transfer_not_found",
+    "transfernotfound",
+    "not_found",
+    "notfound",
+}
+# The body has to be about the transfer, not merely about something missing: "merchant
+# not found" is a configuration problem, not evidence that this reference was never sent.
+_TRANSFER_NOT_FOUND_SUBJECTS = ("transfer", "reference")
+_TRANSFER_NOT_FOUND_MARKERS = (
+    "not found",
+    "does not exist",
+    "no transfer",
+    "could not find",
+    "cannot find",
+    "unknown reference",
+)
+
+
+def _is_transfer_not_found(exc: ProviderRejected) -> bool:
+    """Whether this rejection proves the reference does not exist.
+
+    Two things have to agree: the status has to be 404, and the body has to say the
+    *transfer* is missing. Structured codes are decisive on their own. A bare 404 is
+    not evidence of anything, because a proxy, a renamed path or a misconfigured base
+    URL all produce one, and reading that as "the payout never happened" would reverse
+    a real commitment and authorise a second attempt for money that may have moved.
+    """
+    if exc.status_code != 404:
+        return False
+    payload = getattr(exc, "payload", None) or {}
+    for key in ("code", "type", "error", "reason"):
+        if str(payload.get(key) or "").strip().lower() in _TRANSFER_NOT_FOUND_CODES:
+            return True
+    text = " ".join(str(exc).lower().split())
+    names_the_transfer = any(word in text for word in _TRANSFER_NOT_FOUND_SUBJECTS)
+    says_it_is_missing = any(phrase in text for phrase in _TRANSFER_NOT_FOUND_MARKERS)
+    return names_the_transfer and says_it_is_missing
+
+
 _STATUS_MAP = {
     "success": TransferOutcome.SUCCESS,
     "pending": TransferOutcome.PENDING,
@@ -256,7 +301,18 @@ class PaystackProvider:
         except ProviderUnavailable:
             raise
         except ProviderRejected as exc:
-            # The provider does not know this reference: nothing was sent.
+            if not _is_transfer_not_found(exc):
+                # An API-level rejection is a problem with the question, not an answer
+                # about the money: 401 and 403 mean the key was refused, 429 means we
+                # were throttled, 400 means the call was malformed, and a 404 whose body
+                # does not name the transfer means the request went somewhere else.
+                # Propagate all of them. The caller keeps the commitment, records the
+                # problem and asks again later; calling any of them FAILED here would
+                # reverse the ledger and allow a second payout for a transfer that may
+                # have been sent.
+                raise
+            # Confirmed: the provider holds no transfer under this reference, so this
+            # attempt never left. Only now is "failed" an honest answer.
             return TransferResult(
                 outcome=TransferOutcome.FAILED,
                 provider_reference=reference,
