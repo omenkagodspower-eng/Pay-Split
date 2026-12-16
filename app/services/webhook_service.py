@@ -22,7 +22,8 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.errors import ValidationError
+from app.core.errors import NotFound, ValidationError
+from app.core.logging import get_logger
 from app.models.collection import CollectionAccount
 from app.models.enums import WebhookStatus
 from app.models.ops import WebhookEvent
@@ -33,6 +34,8 @@ from app.services import (
     kyc_service,
     transfer_service,
 )
+
+logger = get_logger(__name__)
 
 PAYSTACK = "paystack"
 DOJAH = "dojah"
@@ -135,6 +138,51 @@ def _resolve_collection_account(session: Session, data: dict) -> CollectionAccou
     return None
 
 
+def _record_processing_failure(
+    session: Session,
+    *,
+    provider: str,
+    event_type: str,
+    payload: dict,
+    error: Exception,
+) -> WebhookResult:
+    """Record a failed attempt in a transaction that can still be written to.
+
+    A database error — a deadlock, a serialisation failure, a constraint — aborts the
+    whole transaction, and PostgreSQL then refuses every later statement with "current
+    transaction is aborted". Flushing the failure record in that state raised that
+    error instead of writing it, so the cause was replaced by its own consequence and
+    nothing was stored at all.
+
+    The session is rolled back first. That discards the partial work of the attempt
+    (which is the point: a failed attempt must not half-apply), and it is safe for the
+    steps this handler commits deliberately — an inflow is committed before the split
+    is attempted, so the money stays in. The event is then stored again, because the
+    rollback removed the row the failed attempt had inserted, and the failure is
+    written in a fresh transaction.
+    """
+    session.rollback()
+    event, _created = store_event(
+        session,
+        provider=provider,
+        event_type=event_type,
+        payload=payload,
+        signature_verified=True,
+    )
+    if event.status is WebhookStatus.PROCESSED:
+        # A concurrent delivery of the same event finished while this one was
+        # failing. Its result stands; this attempt must not overwrite it.
+        return WebhookResult(
+            status=event.status, duplicate=True, event_id=event.id, detail={}
+        )
+    event.status = WebhookStatus.FAILED
+    event.error = str(error)[:300]
+    session.flush()
+    return WebhookResult(
+        status=WebhookStatus.FAILED, duplicate=False, event_id=event.id, detail={}
+    )
+
+
 def handle_paystack(session: Session, payload: dict) -> WebhookResult:
     event_type = str(payload.get("event") or "")
     data = payload.get("data") or {}
@@ -168,11 +216,19 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
         else:
             detail = _handle_transfer(session, event_type, data)
     except Exception as exc:
-        event.status = WebhookStatus.FAILED
-        event.error = str(exc)[:300]
-        session.flush()
-        return WebhookResult(
-            status=WebhookStatus.FAILED, duplicate=False, event_id=event.id, detail={}
+        # Logged before anything else touches the session: once the transaction is
+        # rolled back, this traceback is the only record of the original cause.
+        logger.exception(
+            "paystack webhook %s failed to process event %s",
+            event_type,
+            event.provider_event_id,
+        )
+        return _record_processing_failure(
+            session,
+            provider=PAYSTACK,
+            event_type=event_type,
+            payload=payload,
+            error=exc,
         )
 
     event.status = (
@@ -243,7 +299,10 @@ def _handle_transfer(session: Session, event_type: str, data: dict) -> dict:
         transfer = transfer_service.settle_by_reference(
             session, str(reference), outcome, message=event_type
         )
-    except Exception:
+    except NotFound:
+        # Only a missing transfer is "not ours". Catching everything here reported a
+        # deadlock or a constraint violation as an unknown reference, which marked
+        # the event processed and discarded the reason it failed.
         return {"processed": False, "reason": "no matching transfer"}
 
     if transfer.pay_cycle_id is not None:
