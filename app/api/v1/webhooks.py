@@ -96,6 +96,20 @@ async def paystack_webhook(
         )
 
     result = webhook_service.handle_paystack(session, payload)
+    if result.transient:
+        # The attempt failed for a reason that may not recur, so this is not an
+        # acknowledgement: the provider must deliver the event again. The event row
+        # is kept, with its payload and the error, so that redelivery has something
+        # to pick up and an operator has something to read.
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "retry",
+                "outcome": result.status.value,
+                "duplicate": result.duplicate,
+                "detail": result.detail,
+            },
+        )
     return {
         "status": "ok",
         "outcome": result.status.value,

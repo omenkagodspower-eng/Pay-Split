@@ -30,6 +30,24 @@ from tests.test_money_concurrency import _account, _failed_once_transfer, _rule
 ABORTED = "current transaction is aborted"
 
 
+def transient_failure() -> Exception:
+    """A real serialization failure, in the shape SQLAlchemy raises it.
+
+    SQLSTATE 40001 is what PostgreSQL reports when a concurrent transaction wins a
+    race. Nothing about the request is wrong, and the same statement may succeed if
+    it is run again, which is exactly the case a retry has to survive.
+    """
+    import psycopg
+
+    return sa.exc.OperationalError(
+        "UPDATE transfers ...",
+        {},
+        psycopg.errors.SerializationFailure(
+            "could not serialize access due to concurrent update"
+        ),
+    )
+
+
 def _success_event(reference: str, event_id: int = 9101) -> dict:
     return {
         "event": "transfer.success",
@@ -136,8 +154,11 @@ def test_a_deadlock_in_processing_keeps_the_original_error(
         intruder.close()
 
     response = outcome["response"]
-    assert response["status_code"] == 200, response
+    # A deadlock says nothing about the request, so the provider is asked to try
+    # again rather than told the event is handled.
+    assert response["status_code"] == 503, response
     assert response["json"]["outcome"] == WebhookStatus.FAILED.value, response
+    assert response["json"]["status"] == "retry", response
 
     events = _transfer_events(session)
     assert len(events) == 1, events
@@ -213,14 +234,14 @@ def test_a_database_error_in_processing_is_recorded_not_masked(
     assert _ledger_count(session) == ledger_before
 
 
-def test_a_duplicate_delivery_after_a_failure_does_not_run_the_work_again(
+def test_a_failure_that_may_pass_is_retried_by_the_next_delivery(
     client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
 ):
-    """A recorded failure stays recorded, and the replay does not reprocess.
+    """A failed attempt is picked up again, and finishes the work once.
 
-    The event is stored once, so the second delivery is acknowledged without running
-    the business effect again: a settled payout cannot be booked twice by a retried
-    delivery, and the transfer is left to the verification backstop.
+    The event is stored once, but a failure is not a decision: the delivery is
+    answered with a retry, and the same event arriving again is processed. The
+    second attempt settles the transfer exactly once.
     """
     account = _account(client, bvn_user)
     beneficiary = make_beneficiary(bvn_user)
@@ -233,34 +254,41 @@ def test_a_duplicate_delivery_after_a_failure_does_not_run_the_work_again(
     reference = transfer.provider_reference
     transfer_id = transfer.id
     ledger_before = _ledger_count(session)
-    ledger_id_before = transfer.ledger_transaction_id
 
     def exploding(session_, event_type, data):
-        session_.execute(sa.text("SELECT 1 / 0"))
+        raise transient_failure()
 
     monkeypatch.setattr(webhook_service, "_handle_transfer", exploding)
     first = signed_paystack_webhook(client, _success_event(reference))
-    assert first["status_code"] == 200, first
+    assert first["status_code"] == 503, first
     assert first["json"]["outcome"] == WebhookStatus.FAILED.value, first
+
+    events = _transfer_events(session)
+    assert len(events) == 1, events
+    assert events[0].status is WebhookStatus.FAILED
 
     # Same event, delivered again, with processing now working.
     monkeypatch.undo()
     second = signed_paystack_webhook(client, _success_event(reference))
     assert second["status_code"] == 200, second
     assert second["json"]["duplicate"] is True, second
-    assert second["json"]["outcome"] == WebhookStatus.IGNORED.value, second
+    assert second["json"]["outcome"] == WebhookStatus.PROCESSED.value, second
 
     events = _transfer_events(session)
     assert len(events) == 1, events
-    assert events[0].status is WebhookStatus.FAILED, "the recorded failure was overwritten"
+    assert events[0].status is WebhookStatus.PROCESSED
+    assert events[0].error is None, "the stale failure reason was left on the event"
 
     session.expire_all()
     settled = session.get(Transfer, transfer_id)
     assert settled is not None
-    # Not settled by the replay, and not lost either: still owed an answer.
-    assert settled.status is TransferStatus.PENDING
-    assert settled.ledger_transaction_id == ledger_id_before, "the replay posted"
-    assert _ledger_count(session) == ledger_before
+    # The retry applies the answer it was given, and the late-success rule still
+    # holds: this payout was already reversed, so the success is parked for a person
+    # rather than booked. Retrying must not become a way around that.
+    assert settled.status is TransferStatus.RECONCILIATION_REQUIRED, settled.status
+    assert settled.reversal_transaction_id is not None
+    assert settled.reconciliation_detail
+    assert _ledger_count(session) == ledger_before, "the retry posted a second commitment"
 
 
 def test_a_late_success_still_parks_the_transfer_for_reconciliation(

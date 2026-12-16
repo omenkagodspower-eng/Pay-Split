@@ -15,6 +15,8 @@ Three properties matter more than speed here:
 from __future__ import annotations
 
 import uuid
+import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -22,10 +24,12 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.errors import NotFound, ValidationError
+from app.core.db_errors import is_transient_database_error
+from app.core.errors import Conflict, NotFound, ValidationError
 from app.core.logging import get_logger
+from app.db.session import get_engine
 from app.models.collection import CollectionAccount
-from app.models.enums import WebhookStatus
+from app.models.enums import PayCycleStatus, WebhookStatus
 from app.models.ops import WebhookEvent
 from app.providers.base import TransferOutcome
 from app.services import (
@@ -54,6 +58,17 @@ class WebhookResult:
     duplicate: bool
     event_id: uuid.UUID | None
     detail: dict
+    # Set when the attempt failed for a reason that may not recur, so the endpoint
+    # answers with a retryable status instead of telling the provider it is done.
+    transient: bool = False
+
+
+# A stored event in either state has been decided. Anything else is an attempt that
+# did not finish, and a later delivery of the same event may pick the work up again.
+TERMINAL_EVENT_STATUSES = frozenset({WebhookStatus.PROCESSED, WebhookStatus.IGNORED})
+
+# Namespace for the advisory lock that serialises deliveries of one event.
+_ADVISORY_NAMESPACE = 0x5053  # "PS"
 
 
 def _event_key(event_type: str, data: dict) -> str:
@@ -145,6 +160,7 @@ def _record_processing_failure(
     event_type: str,
     payload: dict,
     error: Exception,
+    transient: bool,
 ) -> WebhookResult:
     """Record a failed attempt in a transaction that can still be written to.
 
@@ -179,8 +195,73 @@ def _record_processing_failure(
     event.error = str(error)[:300]
     session.flush()
     return WebhookResult(
-        status=WebhookStatus.FAILED, duplicate=False, event_id=event.id, detail={}
+        status=WebhookStatus.FAILED,
+        duplicate=False,
+        event_id=event.id,
+        detail={},
+        transient=transient,
     )
+
+
+def _claim_stored_event(session: Session, event: WebhookEvent) -> WebhookEvent | None:
+    """Re-read a stored event under its row lock, or None when it is already decided.
+
+    A delivery whose event is already stored is either a duplicate of finished work
+    or the retry of an attempt that failed. Reading the row again under the lock is
+    what makes that decidable: two retries queue here, and the second one sees the
+    state the first committed instead of working beside it.
+    """
+    locked = session.scalar(
+        sa.select(WebhookEvent).where(WebhookEvent.id == event.id).with_for_update()
+    )
+    if locked is None or locked.status in TERMINAL_EVENT_STATUSES:
+        return None
+    return locked
+
+
+def _event_lock_key(key: str) -> int:
+    """A stable signed 32-bit key for the advisory lock of one event."""
+    value = zlib.crc32(key.encode("utf-8"))
+    return value - 2**32 if value >= 2**31 else value
+
+
+@contextmanager
+def _one_processor_per_event(key: str):
+    """Hold an advisory lock for the whole of one event's work.
+
+    The row lock alone is not enough. ``_handle_charge`` commits the inflow before
+    it attempts the split, and a commit releases row locks, so a second delivery
+    could start the same work between those commits. This lock belongs to a
+    connection rather than a transaction, so it survives those commits.
+
+    It is taken on a connection of its own, not the request's: a Session returns its
+    connection to the pool whenever a transaction ends, so a lock taken through it
+    could be released on a different connection than the one holding it, which leaks
+    the lock and blocks every later delivery of the same event. Holding the
+    connection here for exactly as long as the lock is needed removes that doubt.
+    PostgreSQL releases the lock too if the process or the connection dies.
+    """
+    key_int = _event_lock_key(key)
+    params = {"namespace": _ADVISORY_NAMESPACE, "key": key_int}
+    connection = get_engine().connect()
+    acquired = False
+    try:
+        acquired = bool(
+            connection.execute(
+                sa.text("SELECT pg_try_advisory_lock(:namespace, :key)"), params
+            ).scalar()
+        )
+        yield acquired
+    finally:
+        try:
+            if acquired:
+                connection.execute(
+                    sa.text("SELECT pg_advisory_unlock(:namespace, :key)"), params
+                )
+        except Exception:  # noqa: BLE001 - the connection is going away anyway
+            logger.warning("could not release the advisory lock for webhook event %s", key)
+        finally:
+            connection.close()
 
 
 def handle_paystack(session: Session, payload: dict) -> WebhookResult:
@@ -203,42 +284,70 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
         signature_verified=True,
     )
     if not created:
+        # Stored already. Finished work stays finished; an attempt that failed is
+        # picked up again, which is how a delivery Paystack retries after a transient
+        # failure gets its work done instead of being turned away as a duplicate.
+        stored = _claim_stored_event(session, event)
+        if stored is None:
+            return WebhookResult(
+                status=WebhookStatus.IGNORED,
+                duplicate=True,
+                event_id=event.id,
+                detail={
+                    "reason": "event already processed",
+                    "event": event.provider_event_id,
+                },
+            )
+        event = stored
+
+    with _one_processor_per_event(event.provider_event_id) as mine:
+        if not mine:
+            # Another delivery of this same event is working right now. Nothing has
+            # been written, so the provider must ask again rather than be told the
+            # event is handled.
+            return WebhookResult(
+                status=WebhookStatus.FAILED,
+                duplicate=True,
+                event_id=event.id,
+                detail={"reason": "another delivery is processing this event"},
+                transient=True,
+            )
+
+        try:
+            if event_type == "charge.success":
+                detail = _handle_charge(session, data)
+            else:
+                detail = _handle_transfer(session, event_type, data)
+        except Exception as exc:
+            # Logged before anything else touches the session: once the transaction
+            # is rolled back, this traceback is the only record of the original cause.
+            logger.exception(
+                "paystack webhook %s failed to process event %s",
+                event_type,
+                event.provider_event_id,
+            )
+            return _record_processing_failure(
+                session,
+                provider=PAYSTACK,
+                event_type=event_type,
+                payload=payload,
+                error=exc,
+                transient=is_transient_database_error(exc),
+            )
+
+        event.status = (
+            WebhookStatus.PROCESSED if detail.get("processed") else WebhookStatus.IGNORED
+        )
+        event.processed_at = datetime.now(UTC)
+        # The reason an earlier attempt failed no longer describes the event.
+        event.error = None
+        session.flush()
         return WebhookResult(
-            status=WebhookStatus.IGNORED,
-            duplicate=True,
+            status=event.status,
+            duplicate=not created,
             event_id=event.id,
-            detail={"reason": "event already processed", "event": event.provider_event_id},
+            detail=detail,
         )
-
-    try:
-        if event_type == "charge.success":
-            detail = _handle_charge(session, data)
-        else:
-            detail = _handle_transfer(session, event_type, data)
-    except Exception as exc:
-        # Logged before anything else touches the session: once the transaction is
-        # rolled back, this traceback is the only record of the original cause.
-        logger.exception(
-            "paystack webhook %s failed to process event %s",
-            event_type,
-            event.provider_event_id,
-        )
-        return _record_processing_failure(
-            session,
-            provider=PAYSTACK,
-            event_type=event_type,
-            payload=payload,
-            error=exc,
-        )
-
-    event.status = (
-        WebhookStatus.PROCESSED if detail.get("processed") else WebhookStatus.IGNORED
-    )
-    event.processed_at = datetime.now(UTC)
-    session.flush()
-    return WebhookResult(
-        status=event.status, duplicate=False, event_id=event.id, detail=detail
-    )
 
 
 def _handle_charge(session: Session, data: dict) -> dict:
@@ -264,11 +373,21 @@ def _handle_charge(session: Session, data: dict) -> dict:
         paid_at=_parse_paid_at(data.get("paid_at")),
     )
     if not inflow.created:
-        return {
-            "processed": False,
-            "reason": "this salary period has already been recorded",
-            "cycle_id": str(inflow.cycle.id),
-        }
+        if inflow.cycle.status is not PayCycleStatus.PENDING:
+            # A genuine duplicate: this salary period is booked and its split has
+            # already been decided, so there is nothing left to do.
+            return {
+                "processed": False,
+                "reason": "this salary period has already been recorded",
+                "cycle_id": str(inflow.cycle.id),
+            }
+        # The inflow is booked but the cycle is still pending. That is what a failed
+        # attempt leaves behind, and the retry of it is the delivery that has to
+        # finish the split. Executing a cycle is idempotent, so this cannot book the
+        # salary or reserve anything twice.
+        cycle_id = inflow.cycle.id
+        session.commit()
+        return _execute_after_inflow(session, cycle_id, recovered=True)
 
     # Commit the inflow before attempting the split: the money is in, whatever
     # happens next. Execution then runs in its own transaction, and if it fails
@@ -276,14 +395,35 @@ def _handle_charge(session: Session, data: dict) -> dict:
     cycle_id = inflow.cycle.id
     session.commit()
 
-    report = execution_service.execute_cycle(session, cycle_id)
-    session.commit()
-    return {
+    return _execute_after_inflow(session, cycle_id, recovered=False)
+
+
+def _execute_after_inflow(session: Session, cycle_id: uuid.UUID, *, recovered: bool) -> dict:
+    """Run the split for a booked inflow, in its own transaction."""
+    try:
+        report = execution_service.execute_cycle(session, cycle_id)
+        session.commit()
+    except Conflict:
+        # Another worker owns this cycle at the moment. The salary is booked and
+        # that worker will finish the split, so this delivery has nothing left to
+        # do and must not be recorded as a failure of the payment.
+        session.rollback()
+        return {
+            "processed": True,
+            "cycle_id": str(cycle_id),
+            "status": "executing",
+            "recovered": recovered,
+            "reason": "another worker is executing this cycle",
+        }
+    detail = {
         "processed": True,
         "cycle_id": str(cycle_id),
         "status": report.status.value,
         "distributed_minor": report.distributed_minor,
     }
+    if recovered:
+        detail["recovered"] = True
+    return detail
 
 
 def _handle_transfer(session: Session, event_type: str, data: dict) -> dict:
