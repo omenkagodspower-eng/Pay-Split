@@ -11,7 +11,9 @@ Two different authorities, deliberately:
   financial decision with a person's name on it, so it needs a credential that
   identifies the person, not a shared job secret and not a typed name.
 
-Neither route is a user route.
+Neither route is a user route, and both are kept out of the public OpenAPI
+schema: an operational surface should not be discoverable from the docs a
+client reads.
 """
 
 from __future__ import annotations
@@ -82,6 +84,7 @@ def status_view(session: Session = Depends(get_db)) -> dict:
 @router.get(
     "/reconciliations",
     dependencies=[Depends(require_reconciliation_operator)],
+    include_in_schema=False,
 )
 def open_reconciliations(session: Session = Depends(get_db)) -> list[dict]:
     """Every transfer waiting for a person. Read-only."""
@@ -91,6 +94,7 @@ def open_reconciliations(session: Session = Depends(get_db)) -> list[dict]:
 @router.post(
     "/reconciliations/{transfer_id}",
     response_model=TransferReconciliationOut,
+    include_in_schema=False,
 )
 def decide_reconciliation(
     transfer_id: str,

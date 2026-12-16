@@ -196,6 +196,7 @@ def test_a_parked_transfer_records_the_evidence_and_the_conflict(
     assert detail["reason"] == transfer_service.LATE_SUCCESS_REQUIRES_REVIEW
     assert detail["amount_minor"] == 2_000_000
     assert detail["collection_account_balance_minor"] == 2_000_000
+    assert detail["collection_account_balance_basis"] == "unlocked_snapshot"
     assert detail["provider_reference"] == transfer.provider_reference
     assert detail["commitment_transaction_id"] == commitment_id
     assert detail["reversal_transaction_id"] == reversal_id
@@ -208,6 +209,78 @@ def test_a_parked_transfer_records_the_evidence_and_the_conflict(
     )
     assert audit_row is not None
     assert audit_row.detail["reversal_transaction_id"] == reversal_id
+    assert audit_row.detail["collection_account_balance_basis"] == "unlocked_snapshot"
+
+
+def test_parking_records_the_balance_as_an_unlocked_snapshot(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """The recorded balance is evidence for a person, not a locked reading.
+
+    The read is deliberately unlocked: it is stale the moment it is written, and a
+    locked read could not stay true until an operator reviews the case anyway, so
+    taking the lock would only lengthen a hold inside the webhook transaction. This
+    test fails if the lock is added without changing the label, and fails if the
+    label is dropped while the read stays unlocked.
+    """
+    account = _setup(client, bvn_user, make_beneficiary)
+    transfer = _failed_then_reversed(
+        client, session, payment_provider, account["account_number"]
+    )
+
+    def _refuse(*_args, **_kwargs):
+        raise AssertionError("parking must not take the account lock")
+
+    monkeypatch.setattr(ledger, "lock_account", _refuse)
+    parked = transfer_service.park_late_commitment(session, transfer)
+    session.flush()
+
+    assert parked.status is TransferStatus.RECONCILIATION_REQUIRED
+    assert parked.reconciliation_detail["collection_account_balance_basis"] == (
+        "unlocked_snapshot"
+    )
+    assert parked.reconciliation_detail["collection_account_balance_minor"] == 2_000_000
+
+    # The decision path is the one that takes the lock, and it re-reads the balance
+    # before posting, so the snapshot never authorises a debit.
+    monkeypatch.undo()
+    resolved = transfer_service.resolve_reconciliation(
+        session,
+        parked,
+        decision="restore_commitment",
+        operator="ops-reviewer",
+        note="checked against the provider transfer record",
+    )
+    assert resolved.status is TransferStatus.SUCCESS
+    assert resolved.reconciliation_detail["resolution"]["operator"] == "ops-reviewer"
+
+
+def test_the_reconciliation_routes_are_hidden_from_the_schema_and_still_guarded(
+    client, bvn_user
+):
+    """Hiding an internal route from the docs is not the same as unguarding it.
+
+    Both halves are pinned together, so neither can drift without failing here.
+    """
+    schema = client.get("/openapi.json").json()
+
+    assert "/api/v1/internal/reconciliations" not in schema["paths"]
+    assert "/api/v1/internal/reconciliations/{transfer_id}" not in schema["paths"]
+    # The scheduler's own routes are a different surface and stay documented.
+    assert "/api/v1/internal/jobs/tick" in schema["paths"]
+
+    list_url = "/api/v1/internal/reconciliations"
+    assert client.get(list_url).status_code == 401
+    assert client.get(list_url, headers=INTERNAL).status_code == 401
+    assert client.get(list_url, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.get(list_url, headers=OPERATOR).status_code == 200
+
+    decide_url = "/api/v1/internal/reconciliations/00000000-0000-0000-0000-000000000000"
+    payload = {"decision": "leave_unresolved", "note": "checked the provider record"}
+    assert client.post(decide_url, json=payload).status_code == 401
+    assert client.post(decide_url, headers=INTERNAL, json=payload).status_code == 401
+    # Authenticated, so the route runs and reports the missing transfer.
+    assert client.post(decide_url, headers=OPERATOR, json=payload).status_code == 404
 
 
 def test_a_parked_transfer_is_never_sent_again(

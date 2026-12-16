@@ -360,6 +360,12 @@ def _flag_for_reconciliation(
     both ledger references and the position of its own collection account, so the
     decision is made by a person with the evidence in front of them rather than by
     a retry loop.
+
+    ``available_local`` comes from an unlocked read, so it is stored with
+    ``collection_account_balance_basis`` set to ``"unlocked_snapshot"``: a snapshot
+    for a person to read, not an authoritative balance and not something any code
+    decides on. ``resolve_reconciliation`` locks the account and reads the balance
+    again before it posts.
     """
     transfer.status = TransferStatus.RECONCILIATION_REQUIRED
     transfer.next_attempt_at = None
@@ -368,6 +374,7 @@ def _flag_for_reconciliation(
         "reason": reason,
         "amount_minor": transfer.amount_minor,
         "collection_account_balance_minor": available_local,
+        "collection_account_balance_basis": "unlocked_snapshot",
         "provider_error": provider_error,
         "provider_reference": transfer.provider_reference,
         "provider_transfer_code": transfer.provider_transfer_code,
@@ -397,6 +404,7 @@ def _flag_for_reconciliation(
             "reason": reason,
             "amount_minor": transfer.amount_minor,
             "collection_account_balance_minor": available_local,
+            "collection_account_balance_basis": "unlocked_snapshot",
             "provider_reference": transfer.provider_reference,
             "commitment_transaction_id": transfer.reconciliation_detail[
                 "commitment_transaction_id"
@@ -422,6 +430,14 @@ def park_late_commitment(session: Session, transfer: Transfer) -> Transfer:
     own either: it is our record, and the whole point of the conflict is that the
     provider and our record disagree. A person decides, via
     ``resolve_reconciliation``.
+
+    That reading is deliberately **unlocked**, and the record says so
+    (``collection_account_balance_basis: "unlocked_snapshot"``). It is evidence for a
+    person, never a decision input. Taking the account lock here would lengthen a hold
+    inside the webhook transaction for a number that is out of date the moment it is
+    written, and a locked read could not stay true until an operator reviews the case
+    hours later anyway. The decision path takes the account lock and reads the balance
+    again before it posts, which is where the guarantee lives.
 
     No provider instruction is ever sent from here, so this cannot cause a second
     payout.

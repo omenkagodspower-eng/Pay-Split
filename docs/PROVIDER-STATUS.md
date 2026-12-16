@@ -25,7 +25,7 @@ removed: Paystack reports a merchant-wide balance, not a balance per dedicated a
 it cannot prove that a specific customer's collection account holds the money. Nothing in
 the code now depends on a provider-reported balance.
 
-**No level 3 or 4 claim is made for any provider.****No level 3 or 4 claim is made for any provider.** No request has been sent to
+**No level 3 or 4 claim is made for any provider.** No request has been sent to
 Paystack, Dojah or Resend from this repository, because no sandbox key exists here and
 creating one requires the owner's identity and business details.
 

@@ -206,6 +206,13 @@ The transfer records the evidence an operator needs: the reason, the amount, its
 collection account's ledger balance at detection, the provider reference and transfer code,
 the commitment and reversal transaction ids, the conflicting event and the time.
 
+That balance is an **unlocked informational snapshot**, and the record says so: the detail
+carries `collection_account_balance_basis: "unlocked_snapshot"`. It is read without the
+account lock because it is evidence for a person, not a decision input, and a locked reading
+could not stay true until an operator reviews the case hours later anyway; locking it would
+only lengthen a hold inside the webhook transaction. The decision path re-reads the balance
+under the account lock before it posts, and that is where the guarantee lives.
+
 **The explicit reconciliation step.** Resolution is a decision, not a retry loop. A person
 calls the internal endpoint:
 
