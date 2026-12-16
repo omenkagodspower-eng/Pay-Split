@@ -185,6 +185,35 @@ def _execute_in_new_session(cycle_id: uuid.UUID):
     return call
 
 
+_CYCLE_BUSY = "pay cycle is being processed by another worker"
+
+
+def _execute_allowing_a_busy_cycle(cycle_id: uuid.UUID):
+    """Run one cycle, treating the documented "another worker has it" refusal as an outcome.
+
+    ``claim_cycle`` takes the cycle row with ``FOR UPDATE SKIP LOCKED``, so when a
+    decision holds that row the scheduler is supposed to see nothing and step aside
+    rather than queue behind it. Reporting "cycle busy" is that contract working, and
+    a test that called it a failure would be asserting the scheduler must never meet
+    a decision, which is not what the locking promises.
+
+    Only that exact refusal is converted. A deadlock, a serialisation failure, a lock
+    timeout or any other application error is re-raised, so it still reaches the
+    caller as a failure instead of being absorbed here.
+    """
+    execute = _execute_in_new_session(cycle_id)
+
+    def call():
+        try:
+            return execute()
+        except Exception as exc:  # noqa: BLE001 - narrowed below
+            if exc.__class__.__name__ == "Conflict" and _CYCLE_BUSY in str(exc):
+                return "cycle busy"
+            raise
+
+    return call
+
+
 class _Refused(Exception):
     """A decision that lost the race and was correctly refused for lack of funds."""
 
@@ -941,8 +970,13 @@ def test_a_decision_and_an_execution_of_one_cycle_do_not_deadlock(
 
     A decision took transfer, then account, then wrote the cycle status; execution
     took cycle, then account. With the cycle made runnable again, as recovery does,
-    those two orders close a loop. Both now take the cycle first, so one waits for
-    the other and neither is aborted by PostgreSQL.
+    those two orders close a loop. Both now take the cycle first, so the loop is gone.
+
+    What that guarantees is no deadlock, not a fixed winner. ``claim_cycle`` uses
+    ``FOR UPDATE SKIP LOCKED``, so when the decision holds the cycle the scheduler
+    steps aside with a documented ``Conflict`` instead of waiting. Both answers are
+    accepted here; a deadlock, a lock timeout or any other error is not, because
+    those are re-raised rather than converted.
     """
     account = _account(client, bvn_user)
     beneficiary = make_beneficiary(bvn_user)
@@ -968,15 +1002,44 @@ def test_a_decision_and_an_execution_of_one_cycle_do_not_deadlock(
     results, errors = _in_threads(
         [
             _decide_allowing_refusal(parked.id, "ceo"),
-            _execute_in_new_session(parked.pay_cycle_id),
+            _execute_allowing_a_busy_cycle(parked.pay_cycle_id),
         ]
     )
 
+    # 1. Both workers finished inside the join timeout. A hung thread leaves its slot
+    # empty, so this is also the "nothing waited forever on a lock" check.
+    assert all(result is not None for result in results), (
+        f"a worker did not finish within its timeout: {results}"
+    )
+    # 2 and 6. Neither worker died. The decision converts only its own documented
+    # refusal, and the execution converts only the busy-cycle Conflict, so a deadlock,
+    # a lock timeout or an application error still arrives here as a failure.
     assert errors == [None, None], errors
+    # 3. The decision restored the commitment or was refused for lack of funds; the
+    # execution ran the cycle or stepped aside because the decision held it.
     assert results[0] in {"restored", "refused"}, results
+    assert results[1] == "cycle busy" or isinstance(results[1], PayCycleStatus), results
+
+    # 5. Whatever the interleaving, the books and the transfer are in one of exactly
+    # two coherent states, and never halfway between them.
     session.expire_all()
     ledger.assert_book_balanced(session)
     assert _balance(client, bvn_user) >= 0
+
+    settled = session.get(Transfer, parked.id)
+    assert settled is not None
+    if results[0] == "restored":
+        assert settled.status is TransferStatus.SUCCESS, settled.status
+        assert settled.ledger_transaction_id is not None
+        assert settled.reversal_transaction_id is None, "a restore must consume the reversal"
+        resolution = (settled.reconciliation_detail or {}).get("resolution") or {}
+        assert resolution.get("decision") == "commitment_restored", resolution
+        assert resolution.get("reversal_transaction_id") is not None
+    else:
+        assert settled.status is TransferStatus.RECONCILIATION_REQUIRED, settled.status
+        assert settled.ledger_transaction_id is None, "a refusal must not post a commitment"
+        assert settled.reversal_transaction_id is not None, "a refusal must leave the reversal"
+        assert not (settled.reconciliation_detail or {}).get("resolution")
 
 
 def test_a_stale_provider_result_cannot_overwrite_a_parked_transfer(
