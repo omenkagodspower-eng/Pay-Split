@@ -247,9 +247,13 @@ def _handle_transfer(session: Session, event_type: str, data: dict) -> dict:
         return {"processed": False, "reason": "no matching transfer"}
 
     if transfer.pay_cycle_id is not None:
-        cycle = execution_service.claim_cycle(session, transfer.pay_cycle_id)
-        if cycle[0] is not None:
-            execution_service.refresh_cycle_status(session, cycle[0])
+        # The cycle status is part of this webhook's job, so the cycle is locked
+        # rather than claimed. `claim_cycle` uses SKIP LOCKED: when another worker
+        # held the cycle it returned nothing and the status refresh was silently
+        # dropped, leaving a settled payout on a cycle that still read "partial".
+        cycle = transfer_service.lock_cycle(session, transfer.pay_cycle_id)
+        if cycle is not None:
+            execution_service.refresh_cycle_status(session, cycle)
     return {"processed": True, "transfer_id": str(transfer.id), "status": transfer.status.value}
 
 

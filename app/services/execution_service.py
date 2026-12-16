@@ -218,11 +218,30 @@ def execute_cycle(
 
     report.unallocated_minor = plan.unallocated_minor
 
-    # Funds first: nothing is posted against money that is not there. The account
-    # is locked before the balance is read, so a competing execution or a
-    # reconciliation decision on the same account cannot read the same balance and
-    # spend it twice. Every path that debits a collection account takes this lock
-    # first, and nothing else takes it while holding a wallet lock.
+    wallet_allocations = [
+        allocation
+        for allocation in plan.allocations
+        if allocation.target_type is SplitTargetType.WALLET
+    ]
+    beneficiary_allocations = [
+        allocation
+        for allocation in plan.allocations
+        if allocation.target_type is SplitTargetType.BENEFICIARY
+    ]
+
+    # Global lock order: cycle (claimed above), transfer, collection account, wallet.
+    # A payout row this cycle already has is locked *before* the account is touched,
+    # so execution never waits for a transfer row while holding the account. A retry
+    # and a decision take the transfer first and the account second; holding them in
+    # the other order here is the inversion those two deadlock against.
+    existing = transfer_service.lock_transfers_for_cycle(
+        session, cycle, [allocation.key for allocation in beneficiary_allocations]
+    )
+
+    # Funds next, and before any movement: nothing is posted against money that is
+    # not there. The account is locked before the balance is read, so a competing
+    # execution or a reconciliation decision on the same account cannot read the
+    # same balance and spend it twice. Wallets are locked after it, never before.
     account_id = collection_service.collection_ledger_account_id(account)
     ledger.lock_account(session, account_id)
     available = ledger.account_balance(session, account_id)
@@ -255,17 +274,6 @@ def execute_cycle(
             )
             return _fail(session, cycle, report, f"disbursement blocked: {exc.message}")
 
-    wallet_allocations = [
-        allocation
-        for allocation in plan.allocations
-        if allocation.target_type is SplitTargetType.WALLET
-    ]
-    beneficiary_allocations = [
-        allocation
-        for allocation in plan.allocations
-        if allocation.target_type is SplitTargetType.BENEFICIARY
-    ]
-
     for allocation in wallet_allocations:
         wallet = session.get(Wallet, allocation.target_id)
         if wallet is None:
@@ -283,7 +291,9 @@ def execute_cycle(
 
     reserved: list = []
     for allocation in beneficiary_allocations:
-        transfer = transfer_service.create_transfer(
+        transfer = existing.get(
+            transfer_service.reference_for(cycle.id, allocation.key)
+        ) or transfer_service.create_transfer(
             session,
             cycle=cycle,
             beneficiary_id=allocation.target_id,

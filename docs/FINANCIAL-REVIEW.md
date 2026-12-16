@@ -20,25 +20,90 @@ is backed by a test that fails if the behaviour regresses.
 | I10 | An unverified user is never paid out | limits checked before the first posting | `test_unverified_user_salary_is_not_disbursed` |
 | I11 | `pending` is never reported as paid | cycle status requires every transfer to settle | `test_pending_is_never_treated_as_paid` |
 
-**I13. Every debit of a collection account is serialised on that account.** One discipline,
-applied to every path that takes money out: lock the collection account row, read the
-balance, post, commit. Ordinary split execution takes it before it checks funds; wallet
-allocations and beneficiary commitments are posted while it is held; a reconciliation
-decision takes the transfer row and then the account row; a retry re-takes its funds under
-the same lock. Lock order is always transfer, then collection account, then wallet, so
-nothing deadlocks. No application-level check is relied on: the database enforces it, and
-the tests use real transactions in separate sessions, which is the only way to prove a row
-lock.
+**I13. Every debit of a collection account is serialised on that account, in one lock
+order.** One discipline, applied to every path that takes money out: take the cycle, then the
+transfer, then the collection account, read the balance, post, commit. Execution takes the
+account before it checks funds and posts wallets and beneficiary commitments while it is
+held; a retry and a reconciliation decision take the transfer and then the account; a webhook
+takes the transfer and refreshes its cycle. Every one of them starts at the cycle.
 
-A provider call cannot be made while holding the lock, because it can take seconds and its
-own webhook needs the same account to reverse a failure. So the debit is posted and
-committed *before* the network call: that posting is a reservation, not a payment. A failure
-reverses it, an unknown outcome keeps it, and a retry must take the funds again before it is
-allowed to send, refusing to send at all when the account no longer covers the amount. That
-is what stops two cycles, or a cycle and a decision, from each sending real money against the
-same balance. The last two tests above take the account row with `FOR UPDATE NOWAIT` from
-inside the provider call and assert they get it, so the lock is provably released before
-every network call rather than merely intended to be.
+Locks are always taken in this order, and never in another:
+
+1. the pay cycle — claimed by an execution (`FOR UPDATE SKIP LOCKED`), locked by everything
+   else that needs it;
+2. the transfer row, whenever a transfer is about to be decided, verified or sent;
+3. the collection account row;
+4. the wallet row.
+
+The order matters because the same two rows appear in more than one path, and a pair taken in
+opposite orders is a deadlock. Three orders were wrong before this rule and each one is now
+pinned by a test:
+
+* execution locked the account and then the transfers it already owned, which is the
+  transfer/account pair read backwards against a retry. It now locks the transfers the cycle
+  already has *before* the account, and inserts the ones it creates afterwards, where no other
+  transaction can see them;
+* a reconciliation decision locked the transfer, then the account, and then wrote the cycle
+  status last, while execution took the cycle first and the account second. That pair closes a
+  loop, so the decision now takes the cycle before the transfer;
+* a webhook took the transfer and then the cycle with `SKIP LOCKED`, which never waits and
+  therefore never deadlocks, but silently dropped the status refresh it owed. It now takes the
+  cycle first with a blocking lock.
+
+No application-level check is relied on: the database enforces all of this, and the tests use
+real transactions in separate sessions with a short `lock_timeout`, which is the only way to
+prove a row lock and to fail loudly rather than hang if one is ever taken out of order. The
+provider-call probe takes all three rows — cycle, transfer, account — with `FOR UPDATE NOWAIT`
+from inside the call, so the release of each is proven rather than documented.
+
+**No lock is held across a provider call.** A call can take seconds and its own webhook needs
+the same rows, so the debit is posted and committed *before* the network call: that posting
+is a reservation, not a payment. A failure reverses it, an unknown outcome keeps it, and a
+retry must take the funds again before it is allowed to send, refusing to send at all when
+the account no longer covers the amount. Both the account row and the transfer row are
+released by that commit, and the row is re-read afterwards: a transfer parked by a late
+success while the reservation was being written is not sent. Verification is fetched with no
+lock held and applied under a fresh one, so an answer from a stale read cannot overwrite a
+row another transaction has since parked. Tests take both rows with `FOR UPDATE NOWAIT` from
+inside the provider call and assert they get them, so the release is proven rather than
+intended.
+
+**The release is covered by a durable claim, not by hope.** Because the lock is gone before
+the call, two workers can both reach the send. A dispatch claim (`transfers.dispatch_claimed_at`,
+taken by one atomic `UPDATE ... RETURNING` and cleared when the answer is applied) decides
+which one may call the provider, and `due_transfers` ignores a transfer under a live claim.
+The claim expires after `transfer_dispatch_lease_seconds`, which is how a worker that dies
+mid-send is recovered. A second worker that loses the claim sends nothing at all.
+
+**The claim has an owner, not just a timestamp.** Each claim writes a token, and only the
+worker holding that token may renew it, release it or apply its answer (`expected_token`). A
+worker whose lease was taken over holds a token nobody accepts: its release matches no row,
+and its answer is refused even when the attempt number has not moved yet.
+
+**The lease is renewed while a call is in flight, so expiry means death, not delay.** A
+provider call can outlast the lease. Without renewal the lease would expire mid-call and a
+second worker could take the claim and send the same reference while the first request was
+still running: two provider requests for one payout. `DispatchLease` therefore renews the
+claim from its own connection every third of the lease, and only while the row still carries
+this worker's token. If a renewal finds the token gone, the worker has lost the claim: it
+stops renewing, applies nothing, and its late answer is discarded. Two requests for one
+reference remain possible in exactly one case, a worker that is alive but whose heartbeat has
+failed repeatedly; the reference is the idempotency key, so the provider refuses the duplicate
+and verification settles the transfer from the provider's own record.
+
+**A provider answer never moves a parked transfer.** Every application of a provider result
+re-reads the transfer under its row lock first, and returns it unchanged if it is
+`reconciliation_required`: only an explicit, audited decision leaves that state. A
+verification fetched before the lock was taken may not overwrite any settled state either.
+
+**The provider's own duplicate protection was checked, not assumed.** Paystack's transfer
+error reference documents "Reference already exists on a transfer": a repeated reference is
+rejected rather than silently creating a second payout. That is a second line of defence, not
+the design: our own claim is what stops the second call, and a duplicate-reference rejection
+must be treated as "outcome unknown, verify by reference" rather than as a failure, because
+the first transfer may still be moving. The adapter now does exactly that: a
+duplicate-reference rejection maps to `unknown`, the reservation is kept, and the transfer
+settles only by verification.
 
 Tests: `test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_a_second_decision_waits_for_the_first_and_then_sees_the_new_balance`,
@@ -49,7 +114,18 @@ Tests: `test_two_decisions_on_one_account_cannot_both_spend_the_same_balance`,
 `test_a_retry_does_not_send_money_the_account_no_longer_holds`,
 `test_a_retry_that_can_be_funded_reserves_again_and_is_audited`,
 `test_no_account_lock_is_held_while_the_provider_is_called`,
-`test_no_account_lock_is_held_while_a_retry_is_sent`.
+`test_no_account_lock_is_held_while_a_retry_is_sent`,
+`test_a_retry_takes_the_transfer_lock_before_the_account_lock`,
+`test_a_retry_and_a_decision_on_the_same_transfer_do_not_deadlock`,
+`test_a_parked_transfer_is_never_dispatched_from_a_stale_copy`,
+`test_a_parked_transfer_is_not_due_for_a_retry`,
+`test_a_retry_racing_a_late_success_webhook_never_double_reserves`,
+`test_execution_takes_the_cycle_then_the_transfer_then_the_account`,
+`test_a_decision_and_an_execution_of_one_cycle_do_not_deadlock`,
+`test_a_stale_provider_result_cannot_overwrite_a_parked_transfer`,
+`test_two_workers_cannot_both_send_the_same_payout`,
+`test_a_transfer_under_a_live_claim_is_not_due`,
+`test_a_webhook_refreshes_the_cycle_while_another_worker_holds_it`.
 
 **I12. A late success is never booked automatically.** A payout the provider says succeeded
 after the funds were returned is parked as `reconciliation_required` with the evidence

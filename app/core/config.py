@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     # verified, and always under the same provider reference.
     transfer_max_attempts: int = 3
     transfer_retry_backoff_seconds: int = 60
+    # How long one worker's claim to call the provider for a transfer lasts. A worker
+    # that dies mid-send leaves the claim behind; once it expires the transfer is
+    # dispatchable again. It must be longer than a provider call, not shorter.
+    transfer_dispatch_lease_seconds: int = 120
     # A late success is parked until its funds position can be verified. Checking
     # again is free and cannot pay anyone, so it retries far longer than a send
     # does, backing off to an hourly ceiling before a human takes over.

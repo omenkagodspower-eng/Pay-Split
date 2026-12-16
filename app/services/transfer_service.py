@@ -14,6 +14,9 @@ The three rules that keep money safe here:
 
 from __future__ import annotations
 
+import os
+import socket
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -100,12 +103,52 @@ SETTLED_STATUSES = frozenset(
 )
 
 
+def lock_cycle(session: Session, cycle_id: uuid.UUID) -> PayCycle | None:
+    """Lock one pay cycle row, waiting for it rather than skipping it.
+
+    The cycle is first in the global lock order: cycle, transfer, collection
+    account, wallet. Every path that touches a transfer *and* its cycle takes the
+    cycle first, so no two of them can hold each other's next lock.
+
+    This is deliberately a blocking lock, not ``SKIP LOCKED``: a webhook that
+    skipped the cycle would silently drop the status refresh it owes.
+    """
+    return session.scalar(
+        sa.select(PayCycle).where(PayCycle.id == cycle_id).with_for_update()
+    )
+
+
+def lock_transfers_for_cycle(
+    session: Session, cycle: PayCycle, item_keys: list[str]
+) -> dict[str, Transfer]:
+    """Lock every transfer this cycle already has, before the account is touched.
+
+    Execution locks the cycle, then the transfers it already owns, then the
+    collection account, then wallets. Locking an existing transfer *after* taking
+    the account would invert the order against a retry or a decision, which take
+    the transfer first and the account second, and two such transactions deadlock.
+    Transfers created by this run are inserted afterwards and are invisible to
+    other transactions, so they need no lock of their own.
+    """
+    if not item_keys:
+        return {}
+    references = [reference_for(cycle.id, key) for key in item_keys]
+    rows = session.scalars(
+        sa.select(Transfer)
+        .where(Transfer.provider_reference.in_(references))
+        .order_by(Transfer.provider_reference)
+        .with_for_update()
+    ).all()
+    return {row.provider_reference: row for row in rows}
+
+
 def lock_transfer(session: Session, transfer: Transfer) -> Transfer:
-    """Take the transfer row lock, first in the documented lock order.
+    """Take the transfer row lock, second in the documented lock order.
 
     Every money path takes locks in the order cycle, transfer, collection account,
-    wallet. The transfer is always first among the rows a retry and a decision can
-    both want, because the account lock is what they compete for second: a retry
+    wallet. Callers must already hold the cycle when they take a transfer, so this
+    is the second acquisition, never the first. Among the rows a retry and a decision
+    can both want, the transfer is the one they take before the account: a retry
     that locked the account before its own transfer row would invert the order
     against a reconciliation decision, and two such transactions could deadlock.
 
@@ -426,9 +469,16 @@ def resolve_reconciliation(
     if not operator.strip():
         raise ValidationError("an operator must be named")
 
-    # Lock the transfer row first, then the account. Always in that order, so two
-    # decisions can never deadlock, and a second decision on the same transfer sees
-    # the first one's committed status instead of acting on a stale copy.
+    # Global lock order: cycle, then transfer, then account. The cycle is taken
+    # first because this decision also writes the cycle's status at the end; taking
+    # it last would let a decision hold the account while waiting for a cycle an
+    # execution is holding, which is a deadlock, not a delay.
+    cycle = session.get(PayCycle, transfer.pay_cycle_id)
+    if cycle is None:  # pragma: no cover - FK guarantees it
+        raise NotFound("pay cycle not found")
+    lock_cycle(session, cycle.id)
+    # Then the transfer, so a second decision on the same transfer sees the first
+    # one's committed status instead of acting on a stale copy.
     session.refresh(transfer, with_for_update=True)
     if transfer.status is not TransferStatus.RECONCILIATION_REQUIRED:
         # Already settled or already reviewed: report, change nothing.
@@ -485,6 +535,8 @@ def apply_result(
     *,
     cycle: PayCycle | None = None,
     from_verification: bool = False,
+    expected_attempt: int | None = None,
+    expected_token: str | None = None,
 ) -> Transfer:
     """Apply a provider answer to a transfer and its ledger commitment.
 
@@ -496,10 +548,28 @@ def apply_result(
     """
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
     assert cycle is not None
-    if from_verification:
-        lock_transfer(session, transfer)
-        if transfer.status in SETTLED_STATUSES:
-            return transfer
+    # Every application of a provider answer re-reads the row under its lock first.
+    # The answer may have been fetched seconds ago, and another transaction may have
+    # parked or settled the transfer since: writing the stale answer over that would
+    # erase the only record of a payout nobody has accounted for.
+    lock_transfer(session, transfer)
+    if transfer.status is TransferStatus.RECONCILIATION_REQUIRED:
+        # Parked means a person must decide. No provider answer moves it, in either
+        # direction, until that decision is recorded.
+        return transfer
+    if expected_token is not None and transfer.dispatch_claim_token != expected_token:
+        # Another worker owns this transfer now: this answer belongs to a claim that
+        # was taken over, and writing it would overwrite that worker's attempt.
+        return transfer
+    if expected_attempt is not None and transfer.attempts != expected_attempt:
+        # This answer belongs to an attempt that no longer owns the row: the claim
+        # expired, another worker took over, and it has already moved on. Applying a
+        # late answer here would let an older attempt overwrite a newer one.
+        return transfer
+    if from_verification and transfer.status in SETTLED_STATUSES:
+        # A verification is an answer to a question asked before the lock was taken.
+        # It may not overwrite anything another transaction has already settled.
+        return transfer
 
     if result.provider_transfer_code:
         transfer.provider_transfer_code = result.provider_transfer_code
@@ -547,6 +617,142 @@ def _backoff(attempts: int) -> datetime:
     settings = get_settings()
     delay = settings.transfer_retry_backoff_seconds * max(attempts, 1)
     return datetime.now(UTC) + timedelta(seconds=delay)
+
+
+class DispatchLease:
+    """Keep one worker's dispatch claim alive while its provider call runs.
+
+    The claim is what stops a second worker sending the same payout, and it expires
+    so a worker that dies is recovered. A provider call can outlast the lease, and
+    when it does the expiry is a lie: the worker is alive and its request is still
+    in flight. This renews the claim from its own connection every third of the
+    lease, so an expired claim means the worker is gone rather than merely slow.
+
+    It renews only its own token. If the row no longer carries that token the claim
+    was taken over, and the heartbeat stops: a worker must not keep pretending to
+    own an attempt it has lost. ``lost`` then tells the caller its answer is stale.
+    """
+
+    def __init__(self, transfer_id: uuid.UUID, token: str, *, lease_seconds: float) -> None:
+        self.transfer_id = transfer_id
+        self.token = token
+        self.interval = max(lease_seconds / 3.0, 0.05)
+        self.lost = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> DispatchLease:
+        self._thread = threading.Thread(target=self._beat, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(self.interval * 2, 1.0))
+
+    def _beat(self) -> None:
+        from app.db.session import get_session_factory
+
+        while not self._stop.wait(self.interval):
+            # Opening the connection is part of the attempt, not a precondition: a
+            # factory that cannot produce a session is a beat that failed, and a beat
+            # that failed must be reported as lost rather than escape the thread.
+            session = None
+            try:
+                session = get_session_factory()()
+                renewed = session.execute(
+                    sa.update(Transfer)
+                    .where(
+                        Transfer.id == self.transfer_id,
+                        Transfer.dispatch_claim_token == self.token,
+                    )
+                    .values(dispatch_claimed_at=datetime.now(UTC))
+                )
+                session.commit()
+                if renewed.rowcount != 1:
+                    self.lost = True
+                    return
+            except Exception:  # noqa: BLE001 - cannot confirm, so the claim is lost
+                # A beat that cannot reach the database confirms nothing. Treating an
+                # unconfirmed lease as still owned is how a stale provider answer gets
+                # written over a newer attempt, so the conservative reading is that
+                # ownership is gone: stop beating and report it. The reservation is
+                # untouched, and the next worker recovers the transfer when the lease
+                # expires.
+                self.lost = True
+                return
+            finally:
+                if session is not None:
+                    session.close()
+
+
+def _claim_dispatch(session: Session, transfer: Transfer) -> str | None:
+    """Take the durable right to call the provider for this attempt.
+
+    The row lock alone is not enough: it is released before the network call, on
+    purpose, so a second worker could take it and send the same payout while the
+    first call is still in flight. This claim is written while the lock is held and
+    survives that release, so only one worker at a time may call the provider.
+
+    One atomic UPDATE decides it, so two workers cannot both win. A claim older than
+    the lease is ignored, which is how a worker that died mid-send is recovered.
+
+    Returns the claim's token, or ``None`` when another worker holds a live claim.
+    The token is the worker's proof of ownership: releasing, or applying an answer,
+    requires it, so a worker whose lease expired cannot disturb its successor.
+    """
+    settings = get_settings()
+    now = datetime.now(UTC)
+    stale_before = now - timedelta(seconds=settings.transfer_dispatch_lease_seconds)
+    token = uuid.uuid4().hex
+    claimed = session.execute(
+        sa.update(Transfer)
+        .where(
+            Transfer.id == transfer.id,
+            Transfer.status.in_([TransferStatus.PENDING, TransferStatus.PROCESSING]),
+            sa.or_(
+                Transfer.dispatch_claimed_at.is_(None),
+                Transfer.dispatch_claimed_at < stale_before,
+            ),
+        )
+        .values(
+            dispatch_claimed_at=now,
+            dispatch_claimed_by=_worker_label(),
+            dispatch_claim_token=token,
+        )
+        .returning(Transfer.id)
+    ).first()
+    session.flush()
+    if claimed is None:
+        return None
+    session.refresh(transfer)
+    return token
+
+
+def _release_dispatch(session: Session, transfer: Transfer, token: str | None) -> bool:
+    """Give up the claim once the answer has been applied, if it is still ours.
+
+    The UPDATE is conditional on the token, so a worker whose lease expired and was
+    taken over cannot clear the claim its successor is using. It returns whether the
+    claim was ours, which is also the honest answer to "may this answer be applied".
+    """
+    if token is None:
+        return False
+    result = session.execute(
+        sa.update(Transfer)
+        .where(Transfer.id == transfer.id, Transfer.dispatch_claim_token == token)
+        .values(dispatch_claimed_at=None, dispatch_claimed_by=None, dispatch_claim_token=None)
+    )
+    session.flush()
+    released = result.rowcount == 1
+    if released:
+        session.refresh(transfer)
+    return released
+
+
+def _worker_label() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"[:64]
 
 
 def _reserve_for_retry(
@@ -619,11 +825,22 @@ def dispatch(
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
     assert cycle is not None
 
+    # Global lock order: cycle, then transfer. The cycle is taken first so a webhook
+    # (which needs both to refresh the cycle status) and a retry can never hold each
+    # other's next lock.
+    lock_cycle(session, cycle.id)
+
     # The copy this was called with may already be out of date: a webhook can have
     # parked or settled the transfer since it was loaded. Lock the row and decide
     # from what is committed, never from the caller's snapshot.
     lock_transfer(session, transfer)
     if transfer.status in SETTLED_STATUSES:
+        return transfer
+    claim_token = _claim_dispatch(session, transfer)
+    if claim_token is None:
+        # Another worker holds a live claim on this attempt. Its provider call is in
+        # flight or about to be; sending as well would be a second payout attempt for
+        # the same money.
         return transfer
 
     from app.models.beneficiary import Beneficiary
@@ -641,19 +858,39 @@ def dispatch(
         # re-check the state under the lock afterwards instead of assuming it held.
         reference = transfer.provider_reference
         session.commit()
+        lease_lost = False
         try:
-            verification = provider.verify_transfer(reference)
+            with DispatchLease(
+                transfer.id,
+                claim_token,
+                lease_seconds=get_settings().transfer_dispatch_lease_seconds,
+            ) as lease:
+                verification = provider.verify_transfer(reference)
+            lease_lost = lease.lost
         except Exception as exc:
             lock_transfer(session, transfer)
+            # The verification never produced an answer, so the claim has done its
+            # job: give it back, if it is still ours, instead of leaving it to age.
+            _release_dispatch(session, transfer, claim_token)
             if transfer.status in SETTLED_STATUSES:
                 return transfer
             transfer.next_attempt_at = _backoff(transfer.attempts)
             transfer.last_error = f"verification unavailable: {str(exc)[:200]}"
             session.flush()
             return transfer
+        if lease_lost:
+            # Ownership could not be confirmed while the verification was in flight:
+            # another worker may own this transfer now. Apply nothing and release
+            # nothing; the answer stays readable through the provider's own record.
+            return transfer
         if verification.outcome is not TransferOutcome.FAILED:
             return apply_result(
-                session, transfer, verification, cycle=cycle, from_verification=True
+                session,
+                transfer,
+                verification,
+                cycle=cycle,
+                from_verification=True,
+                expected_token=claim_token,
             )
         # The provider has no record of it, so sending again cannot double-pay.
         lock_transfer(session, transfer)
@@ -669,6 +906,7 @@ def dispatch(
     # attempt is not sent at all rather than sent unreserved.
     reservation = _reserve_for_retry(session, transfer, cycle)
     if reservation in {"ineligible", "unfunded"}:
+        _release_dispatch(session, transfer, claim_token)
         return transfer
 
     # Release every lock before the network call, always: the transfer row and the
@@ -685,15 +923,23 @@ def dispatch(
     # returns its first answer for a repeated reference.
     session.refresh(transfer)
     if not _is_sendable(transfer):
+        _release_dispatch(session, transfer, claim_token)
         return transfer
 
+    lease_lost = False
     try:
-        result = provider.initiate_transfer(
-            recipient_code=beneficiary.provider_recipient_code,
-            amount_minor=transfer.amount_minor,
-            reference=transfer.provider_reference,
-            reason=f"PaySplit payout {cycle.period_key}",
-        )
+        with DispatchLease(
+            transfer.id,
+            claim_token,
+            lease_seconds=get_settings().transfer_dispatch_lease_seconds,
+        ) as lease:
+            result = provider.initiate_transfer(
+                recipient_code=beneficiary.provider_recipient_code,
+                amount_minor=transfer.amount_minor,
+                reference=transfer.provider_reference,
+                reason=f"PaySplit payout {cycle.period_key}",
+            )
+        lease_lost = lease.lost
     except Exception as exc:
         # Transport failure: outcome unknown, so record it and verify later.
         result = TransferResult(
@@ -701,15 +947,46 @@ def dispatch(
             provider_reference=transfer.provider_reference,
             message=f"provider call failed: {str(exc)[:200]}",
         )
-    return apply_result(session, transfer, result, cycle=cycle)
+    if lease_lost:
+        # The claim was taken over while this call was in flight: another worker owns
+        # the attempt now, so this answer is not applied. It stays in the provider's
+        # record and the next verification reads it from there.
+        return transfer
+
+    # The attempt this answer belongs to. If the claim expires while the provider is
+    # still thinking, another worker may take over and advance the transfer; this
+    # number is what stops the late answer from being written over that work.
+    attempt = transfer.attempts
+    applied = apply_result(
+        session,
+        transfer,
+        result,
+        cycle=cycle,
+        expected_attempt=attempt,
+        expected_token=claim_token,
+    )
+    _release_dispatch(session, applied, claim_token)
+    return applied
 
 
 def settle_by_reference(
     session: Session, reference: str, outcome: TransferOutcome, *, message: str | None = None
 ) -> Transfer:
     """Apply a provider webhook to the transfer it refers to."""
-    # Lock the transfer before anything else it touches, so a webhook and a retry
-    # cannot each act on their own stale copy of the same transfer row.
+    # Global lock order: cycle, then transfer. The cycle has to be found without a
+    # lock first, because the transfer row is what says which cycle it belongs to;
+    # both rows are then re-read under their locks before anything is decided.
+    cycle_id = session.scalar(
+        sa.select(Transfer.pay_cycle_id).where(Transfer.provider_reference == reference)
+    )
+    if cycle_id is None and not session.scalar(
+        sa.select(sa.func.count()).select_from(Transfer).where(
+            Transfer.provider_reference == reference
+        )
+    ):
+        raise NotFound("transfer not found")
+    if cycle_id is not None:
+        lock_cycle(session, cycle_id)
     transfer = session.scalar(
         sa.select(Transfer)
         .where(Transfer.provider_reference == reference)
@@ -727,12 +1004,21 @@ def settle_by_reference(
 
 def due_transfers(session: Session, *, limit: int = 50) -> list[Transfer]:
     now = datetime.now(UTC)
+    stale_before = now - timedelta(
+        seconds=get_settings().transfer_dispatch_lease_seconds
+    )
     return list(
         session.scalars(
             sa.select(Transfer)
             .where(
                 Transfer.status.in_([TransferStatus.PENDING, TransferStatus.PROCESSING]),
                 sa.or_(Transfer.next_attempt_at.is_(None), Transfer.next_attempt_at <= now),
+                # A transfer whose dispatch is in flight is not due: another worker
+                # owns the call, and picking it up would be a second payout attempt.
+                sa.or_(
+                    Transfer.dispatch_claimed_at.is_(None),
+                    Transfer.dispatch_claimed_at < stale_before,
+                ),
             )
             .order_by(Transfer.created_at)
             .limit(limit)

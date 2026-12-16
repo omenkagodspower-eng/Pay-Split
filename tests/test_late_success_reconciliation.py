@@ -610,7 +610,9 @@ def test_the_downgrade_refuses_while_a_reconciliation_is_open(tmp_path):
             )
 
         result = subprocess.run(
-            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            # Target the revision before 0004 explicitly: "-1" now steps off 0005
+            # (the dispatch claim) and would never reach the guard under test.
+            [sys.executable, "-m", "alembic", "downgrade", "0003_rate_limits"],
             capture_output=True,
             text=True,
             env=env,
@@ -643,7 +645,9 @@ def test_the_downgrade_runs_once_nothing_is_parked(tmp_path):
     url, env, server = _migrated_database(tmp_path, None)
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "alembic", "downgrade", "-1"],
+            # Target the revision before 0004 explicitly: "-1" now steps off 0005
+            # (the dispatch claim) and would never reach the guard under test.
+            [sys.executable, "-m", "alembic", "downgrade", "0003_rate_limits"],
             capture_output=True,
             text=True,
             env=env,
@@ -974,3 +978,126 @@ def test_the_same_transfer_decided_twice_at_once_posts_one_commitment(
     assert _count(session, "recommit:") == 1
     assert _balance(client, bvn_user) == 0
     assert ledger.assert_book_balanced(session) is None
+
+
+def test_the_dispatch_downgrade_refuses_while_a_claim_is_live(tmp_path):
+    """A rollback must not remove the claim while a provider call may be in flight.
+
+    The older code has no claim to respect, so dropping the columns mid-dispatch
+    would let a second worker send the same payout reference.
+    """
+    url, env, server = _migrated_database(tmp_path, None)
+    try:
+        engine = sa.create_engine(url)
+        with engine.begin() as connection:
+            user_id = connection.execute(
+                sa.text(
+                    "INSERT INTO users (id, email, password_hash, full_name, status, "
+                    "kyc_status, kyc_tier, created_at, updated_at) VALUES "
+                    "(gen_random_uuid(), 'live-claim@example.com', 'x', 'Live Claim', "
+                    "'active', 'unverified', 'unverified', now(), now()) "
+                    "RETURNING id"
+                )
+            ).scalar_one()
+            connection.execute(
+                sa.text(
+                    "INSERT INTO transfers (id, user_id, amount_minor, provider, "
+                    "status, provider_reference, attempts, created_at, "
+                    "dispatch_claimed_at, dispatch_claimed_by, dispatch_claim_token) "
+                    "VALUES (gen_random_uuid(), :user_id, 2000000, 'paystack', "
+                    "'pending', 'pst_live_claim', 1, now(), now(), 'worker-a', "
+                    "'token-in-flight')"
+                ),
+                {"user_id": user_id},
+            )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "0004_reconciliation"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=REPO_ROOT,
+        )
+
+        assert result.returncode != 0
+        assert "refusing to downgrade" in (result.stderr + result.stdout)
+        assert "still hold a dispatch claim" in (result.stderr + result.stdout)
+        with engine.connect() as connection:
+            columns = {
+                row[0]
+                for row in connection.execute(
+                    sa.text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = 'transfers'"
+                    )
+                )
+            }
+            token = connection.execute(
+                sa.text(
+                    "SELECT dispatch_claim_token FROM transfers "
+                    "WHERE provider_reference = 'pst_live_claim'"
+                )
+            ).scalar_one()
+        assert "dispatch_claim_token" in columns
+        assert token == "token-in-flight"
+        engine.dispose()
+    finally:
+        server.cleanup()
+
+
+def test_an_expired_claim_still_blocks_the_dispatch_downgrade(tmp_path):
+    """Expiry does not clear a token, so an abandoned claim must still refuse.
+
+    The lease decides when another worker may take the claim over; it never writes a
+    NULL. A row left behind by a dead worker therefore keeps its token, and the guard
+    has to treat that as an outstanding claim rather than let a rollback assume time
+    has resolved it.
+    """
+    url, env, server = _migrated_database(tmp_path, None)
+    try:
+        engine = sa.create_engine(url)
+        with engine.begin() as connection:
+            user_id = connection.execute(
+                sa.text(
+                    "INSERT INTO users (id, email, password_hash, full_name, status, "
+                    "kyc_status, kyc_tier, created_at, updated_at) VALUES "
+                    "(gen_random_uuid(), 'stale-claim@example.com', 'x', 'Stale Claim', "
+                    "'active', 'unverified', 'unverified', now(), now()) "
+                    "RETURNING id"
+                )
+            ).scalar_one()
+            connection.execute(
+                sa.text(
+                    "INSERT INTO transfers (id, user_id, amount_minor, provider, "
+                    "status, provider_reference, attempts, created_at, "
+                    "dispatch_claimed_at, dispatch_claimed_by, dispatch_claim_token) "
+                    "VALUES (gen_random_uuid(), :user_id, 2000000, 'paystack', "
+                    "'pending', 'pst_stale_claim', 1, now(), "
+                    "now() - interval '1 hour', 'worker-dead', 'token-abandoned')"
+                ),
+                {"user_id": user_id},
+            )
+
+        result = subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "0004_reconciliation"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=REPO_ROOT,
+        )
+
+        assert result.returncode != 0, "an expired claim must not permit a downgrade"
+        output = result.stderr + result.stdout
+        assert "refusing to downgrade" in output
+        assert "expired or not" in output
+        with engine.connect() as connection:
+            token = connection.execute(
+                sa.text(
+                    "SELECT dispatch_claim_token FROM transfers "
+                    "WHERE provider_reference = 'pst_stale_claim'"
+                )
+            ).scalar_one()
+        assert token == "token-abandoned"
+        engine.dispose()
+    finally:
+        server.cleanup()

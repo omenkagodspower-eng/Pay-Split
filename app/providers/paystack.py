@@ -40,6 +40,51 @@ from app.providers.base import (
 # Sandbox dedicated virtual accounts must be requested from the test bank.
 SANDBOX_PREFERRED_BANK = "test-bank"
 
+# Paystack refuses a transfer reference it has already seen ("Reference already
+# exists on a transfer"). That is not a failed payout: the original instruction may
+# well have moved money, and this reference is our idempotency key, so the only safe
+# reading is "unknown" until the original is verified by reference.
+#
+# Paystack documents no machine-readable error code for this: its error bodies are
+# `{"status": false, "message": "..."}` plus an HTTP status, and its own error guide
+# recommends pairing the message with the status code. So identification is
+# structured where the body offers a code (some endpoints do), and falls back to the
+# documented transfer wording where it does not. The wording list is deliberately
+# narrow: a broad "duplicate" match would swallow unrelated rejections.
+_DUPLICATE_CODE_VALUES = frozenset(
+    {
+        "duplicate_reference",
+        "duplicate_transfer_reference",
+        "duplicate_transaction_reference",
+        "reference_exists",
+        "reference_already_exists",
+    }
+)
+_DUPLICATE_MESSAGE_PHRASES = (
+    "reference already exists",
+    "already exists on a transfer",
+    "reference has already been used",
+    "duplicate transaction reference",
+    "duplicate transfer reference",
+)
+
+
+def _is_duplicate_reference(exc: ProviderRejected) -> bool:
+    """Whether this rejection means "that reference has already been sent".
+
+    Structured first: a `code`, `type`, `error` or `reason` field naming a duplicate
+    reference is decisive. Only then the documented message wording, matched against
+    a normalised string so spacing and case cannot defeat it.
+    """
+    payload = getattr(exc, "payload", None) or {}
+    for key in ("code", "type", "error", "reason"):
+        value = str(payload.get(key) or "").strip().lower()
+        if value in _DUPLICATE_CODE_VALUES:
+            return True
+    text = " ".join(str(exc).lower().split())
+    return any(phrase in text for phrase in _DUPLICATE_MESSAGE_PHRASES)
+
+
 _STATUS_MAP = {
     "success": TransferOutcome.SUCCESS,
     "pending": TransferOutcome.PENDING,
@@ -104,7 +149,9 @@ class PaystackProvider:
             raise ProviderUnavailable("paystack returned a non-JSON response") from exc
         if response.status_code >= 400 or not payload.get("status", False):
             raise ProviderRejected(
-                str(payload.get("message") or f"paystack returned {response.status_code}")
+                str(payload.get("message") or f"paystack returned {response.status_code}"),
+                status_code=response.status_code,
+                payload=payload,
             )
         return payload.get("data") or {}
 
@@ -177,10 +224,20 @@ class PaystackProvider:
                 message=str(exc)[:200],
             )
         except ProviderRejected as exc:
+            message = str(exc)
+            if _is_duplicate_reference(exc):
+                # Someone already sent this reference. Do not call it failed, and do
+                # not send again: report it as unknown so the caller verifies the
+                # original transfer and follows what the provider actually did.
+                return TransferResult(
+                    outcome=TransferOutcome.UNKNOWN,
+                    provider_reference=reference,
+                    message=f"duplicate reference, outcome unverified: {message}"[:200],
+                )
             return TransferResult(
                 outcome=TransferOutcome.FAILED,
                 provider_reference=reference,
-                message=str(exc)[:200],
+                message=message[:200],
             )
 
         status = str(data.get("status", "")).lower()

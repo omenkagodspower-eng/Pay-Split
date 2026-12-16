@@ -47,6 +47,34 @@ Does not prove:
 * that a real transfer settles, or what Paystack's real failure callbacks look like;
 * anything about liveness widget behaviour in Dojah's sandbox.
 
+## What the Paystack sandbox can verify without moving real money
+
+Sandbox transfers are funded by test balance, not customer money, but no key exists in
+this repository, so **none of the following has been run**. They are listed so the first
+session with a test key has a checklist, and so nothing below is later claimed as done.
+
+Verifiable with a test secret key, no payout required:
+
+* `GET /balance` — the account answers and the key is accepted;
+* `GET /bank` and `POST /bank/resolve` — account resolution, no money moves;
+* `POST /transferrecipient` — creates a recipient and returns a `recipient_code`;
+* `GET /transfer/verify/:reference` — returns `404`-style "not found" for an unknown
+  reference, which is the answer the retry path depends on;
+* webhook signature: an HMAC-SHA512 of the raw body with the test secret, including the
+  re-serialised-body case the adapter already rejects;
+* the duplicate-reference rejection: send the same reference twice and capture the exact
+  body and status, which is the only way to confirm the message the adapter matches on.
+
+Requires a payout to observe, so it stays untested until the owner authorises a sandbox
+transfer:
+
+* a transfer that settles, and the shape of `transfer.success`;
+* a transfer that fails, and `transfer.failed`;
+* whether a sandbox transfer can be reversed at all, and what `transfer.reversed` carries.
+
+Deliberately not attempted here: any transfer against a live key. Real-money movement is
+outside what this round authorises, and a sandbox result would not license it anyway.
+
 ## What is needed to reach level 3
 
 1. `PAYSTACK_SECRET_KEY` — test secret key from the Paystack dashboard.

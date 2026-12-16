@@ -12,7 +12,9 @@ guarantee being tested is a row lock. An in-process check would pass without it.
 from __future__ import annotations
 
 import threading
+import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 
@@ -26,7 +28,7 @@ from app.models.enums import (
     TransferStatus,
 )
 from app.models.ops import AuditLog
-from app.providers.base import TransferOutcome
+from app.providers.base import TransferOutcome, TransferResult
 from app.services import collection_service, execution_service, ledger, transfer_service
 from tests.conftest import fund_salary, signed_paystack_webhook
 
@@ -96,7 +98,6 @@ def _drain(session, account_id: uuid.UUID, amount_minor: int) -> None:
 
 def _pending_cycle(session, account, amount_minor: int, *, period: str) -> uuid.UUID:
     """Book a salary without executing it, so it can be run in a chosen order."""
-    from datetime import datetime
 
     result = collection_service.record_inflow(
         session,
@@ -176,6 +177,30 @@ def _execute_in_new_session(cycle_id: uuid.UUID):
             return report.status
         finally:
             db.close()
+
+    return call
+
+
+class _Refused(Exception):
+    """A decision that lost the race and was correctly refused for lack of funds."""
+
+
+def _decide_allowing_refusal(transfer_id: uuid.UUID, operator: str):
+    """A decision that may legitimately be refused when another spender won.
+
+    Under contention the financially valid answer for the loser is a refusal, not a
+    successful posting. A test that treated that refusal as a failure would be
+    asserting that the race has one fixed winner.
+    """
+    decide = _decide_in_new_session(transfer_id, operator)
+
+    def call():
+        try:
+            return decide()
+        except Exception as exc:  # noqa: BLE001 - narrowed below
+            if exc.__class__.__name__ == "Conflict":
+                return "refused"
+            raise _Refused(str(exc)) from exc
 
     return call
 
@@ -283,7 +308,7 @@ def test_a_reconciliation_and_an_execution_cannot_both_spend_the_same_balance(
 
     results, errors = _in_threads(
         [
-            _decide_in_new_session(parked.id, "lead-engineer"),
+            _decide_allowing_refusal(parked.id, "lead-engineer"),
             _execute_in_new_session(cycle_id),
         ]
     )
@@ -336,7 +361,7 @@ def test_mixed_concurrent_spending_never_overdraws_the_account(
         [
             _execute_in_new_session(first),
             _execute_in_new_session(second),
-            _decide_in_new_session(parked.id, "ceo"),
+            _decide_allowing_refusal(parked.id, "ceo"),
         ]
     )
     assert errors == [None, None, None], errors
@@ -468,29 +493,41 @@ class _LockProbe:
     behind it.
     """
 
-    def __init__(self, inner, account_ledger_id):
+    def __init__(self, inner, account_ledger_id, transfer_id, cycle_id=None):
         self.inner = inner
         self.account_ledger_id = account_ledger_id
+        self.transfer_id = transfer_id
+        self.cycle_id = cycle_id
         self.lock_free: list[bool] = []
+        self.transfer_lock_free: list[bool] = []
+        self.cycle_lock_free: list[bool] = []
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
 
-    def initiate_transfer(self, **kwargs):
+    def _take(self, table, identifier):
         probe = get_session_factory()()
         try:
             probe.execute(
-                sa.text(
-                    "SELECT id FROM ledger_accounts WHERE id = :id FOR UPDATE NOWAIT"
-                ),
-                {"id": self.account_ledger_id},
+                sa.text(f"SELECT id FROM {table} WHERE id = :id FOR UPDATE NOWAIT"),
+                {"id": identifier},
             )
-            self.lock_free.append(True)
+            return True
         except sa.exc.OperationalError:
-            self.lock_free.append(False)
+            return False
         finally:
             probe.rollback()
             probe.close()
+
+    def initiate_transfer(self, **kwargs):
+        # All three rows, not just the account: the release of the whole lock chain is
+        # what the send depends on, and a probe that checked one row would pass while
+        # the cycle or the transfer was still held.
+        self.lock_free.append(self._take("ledger_accounts", self.account_ledger_id))
+        if self.transfer_id is not None:
+            self.transfer_lock_free.append(self._take("transfers", self.transfer_id))
+        if self.cycle_id is not None:
+            self.cycle_lock_free.append(self._take("pay_cycles", self.cycle_id))
         return self.inner.initiate_transfer(**kwargs)
 
 
@@ -510,12 +547,15 @@ def test_no_account_lock_is_held_while_the_provider_is_called(
 
     stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
     cycle = _pending_cycle(session, stored, 1_000_000, period="2026-12-01T09:00:00")
-    probe = _LockProbe(payment_provider, str(stored.ledger_account_id))
+    # The transfer row does not exist until execution creates it, so only the
+    # account row can be probed here; the retry test probes both.
+    probe = _LockProbe(payment_provider, str(stored.ledger_account_id), None, str(cycle))
 
     report = execution_service.execute_cycle(session, cycle, provider=probe)
 
     assert report.status is PayCycleStatus.COMPLETED, report.failure_reason
     assert probe.lock_free == [True], "the account lock was held across the provider call"
+    assert probe.cycle_lock_free == [True], "the cycle lock was held across the provider call"
 
 
 def test_no_account_lock_is_held_while_a_retry_is_sent(
@@ -542,11 +582,18 @@ def test_no_account_lock_is_held_while_a_retry_is_sent(
     from app.models.collection import CollectionAccount
 
     stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
-    probe = _LockProbe(payment_provider, str(stored.ledger_account_id))
+    probe = _LockProbe(
+        payment_provider,
+        str(stored.ledger_account_id),
+        str(transfer.id),
+        str(transfer.pay_cycle_id),
+    )
 
     transfer_service.dispatch(session, transfer, provider=probe)
 
     assert probe.lock_free == [True], "the account lock was held across the retry's send"
+    assert probe.transfer_lock_free == [True], "the transfer lock was held across the send"
+    assert probe.cycle_lock_free == [True], "the cycle lock was held across the send"
     session.expire_all()
     assert session.scalar(sa.select(Transfer)).status is TransferStatus.SUCCESS
 
@@ -776,3 +823,1083 @@ def test_a_retry_racing_a_late_success_webhook_never_double_reserves(
         assert settled.status is TransferStatus.SUCCESS, (settled.status, results)
         assert balance == 0, (balance, results)
         assert settled.reversal_transaction_id is None
+
+
+# --------------------------------------------------------------------------
+# the global lock order: cycle, transfer, collection account, wallet
+# --------------------------------------------------------------------------
+
+
+def _credit(session, account_id: uuid.UUID, amount_minor: int) -> None:
+    """Put money back into the collection account, for a cycle that runs twice."""
+    account = session.get(collection_service.CollectionAccount, account_id)
+    assert account is not None
+    suspense = ledger.get_or_create_system_account(
+        session, ledger.SUSPENSE_CODE, LedgerAccountKind.SUSPENSE
+    )
+    ledger.post_transaction(
+        session,
+        kind=TransactionKind.ADJUSTMENT,
+        reference=f"credit:{uuid.uuid4()}",
+        idempotency_key=f"credit:{uuid.uuid4()}",
+        description="unrelated inflow",
+        postings=[
+            ledger.Posting(
+                account_id=collection_service.collection_ledger_account_id(account),
+                direction=EntryDirection.CREDIT,
+                amount_minor=amount_minor,
+                memo="unrelated inflow",
+            ),
+            ledger.Posting(
+                account_id=suspense.id,
+                direction=EntryDirection.DEBIT,
+                amount_minor=amount_minor,
+                memo="unrelated inflow",
+            ),
+        ],
+    )
+    session.commit()
+
+
+def test_execution_takes_the_cycle_then_the_transfer_then_the_account(
+    client, bvn_user, session, make_beneficiary, monkeypatch
+):
+    """A re-run of a cycle that already has payouts must not invert the order.
+
+    This is the case the audit called out: execution that locks an existing transfer
+    *after* the account, while a retry or a decision takes the transfer first. Here
+    the cycle is run twice, so its transfers already exist, and the acquisitions are
+    recorded to prove the order.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    cycle_id = _pending_cycle(session, session.get(
+        collection_service.CollectionAccount, uuid.UUID(account["id"])
+    ), 2_000_000, period="2026-12-05T09:00:00")
+
+    from app.models.collection import CollectionAccount
+
+    stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
+    assert stored is not None
+
+    execution_service.execute_cycle(session, cycle_id)
+    session.commit()
+
+    session.expire_all()
+    assert session.scalars(sa.select(Transfer)).all(), "the first run created the payouts"
+    cycle = session.get(PayCycle, cycle_id)
+    assert cycle is not None
+    cycle.status = PayCycleStatus.PENDING
+    session.commit()
+    _credit(session, stored.id, 2_000_000)
+
+    order: list[str] = []
+    real_claim = execution_service.claim_cycle
+    real_transfers_lock = transfer_service.lock_transfers_for_cycle
+    real_account_lock = ledger.lock_account
+
+    def spy_claim(db, cid):
+        order.append("cycle")
+        return real_claim(db, cid)
+
+    def spy_transfers(db, cyc, keys):
+        locked = real_transfers_lock(db, cyc, keys)
+        if locked:
+            order.append("transfer")
+        return locked
+
+    def spy_account(db, aid):
+        order.append("account")
+        return real_account_lock(db, aid)
+
+    monkeypatch.setattr(execution_service, "claim_cycle", spy_claim)
+    monkeypatch.setattr(transfer_service, "lock_transfers_for_cycle", spy_transfers)
+    monkeypatch.setattr(ledger, "lock_account", spy_account)
+
+    execution_service.execute_cycle(session, cycle_id)
+    session.commit()
+
+    assert order[:3] == ["cycle", "transfer", "account"], order
+    # And nowhere in the run may the account be taken before a transfer.
+    if "transfer" in order:
+        assert order.index("transfer") < order.index("account"), order
+
+
+def test_a_decision_and_an_execution_of_one_cycle_do_not_deadlock(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The pair the audit identified as a real deadlock, run at the same time.
+
+    A decision took transfer, then account, then wrote the cycle status; execution
+    took cycle, then account. With the cycle made runnable again, as recovery does,
+    those two orders close a loop. Both now take the cycle first, so one waits for
+    the other and neither is aborted by PostgreSQL.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    parked = _parked_transfer(client, session, payment_provider, account["account_number"])
+
+    from app.models.collection import CollectionAccount
+
+    stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
+    assert stored is not None
+    _credit(session, stored.id, 2_000_000)
+
+    session.expire_all()
+    cycle = session.get(PayCycle, parked.pay_cycle_id)
+    assert cycle is not None
+    cycle.status = PayCycleStatus.PENDING
+    session.commit()
+
+    results, errors = _in_threads(
+        [
+            _decide_allowing_refusal(parked.id, "ceo"),
+            _execute_in_new_session(parked.pay_cycle_id),
+        ]
+    )
+
+    assert errors == [None, None], errors
+    assert results[0] in {"restored", "refused"}, results
+    session.expire_all()
+    ledger.assert_book_balanced(session)
+    assert _balance(client, bvn_user) >= 0
+
+
+def test_a_stale_provider_result_cannot_overwrite_a_parked_transfer(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A result fetched before the park must not erase the park.
+
+    The copy here is loaded by a second session and never refreshed: exactly what a
+    worker holds when its provider call was in flight while a late-success webhook
+    parked the same transfer.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    # The copy a worker would be holding: loaded before the webhook below parks it.
+    assert transfer.status is TransferStatus.PENDING
+    assert transfer.reversal_transaction_id is not None
+    reference = transfer.provider_reference
+
+    payment_provider.settle(reference, TransferOutcome.FAILED)
+    signed_paystack_webhook(
+        client, {"event": "transfer.failed", "data": {"id": 4301, "reference": reference}}
+    )
+    payment_provider.settle(reference, TransferOutcome.SUCCESS)
+    signed_paystack_webhook(
+        client, {"event": "transfer.success", "data": {"id": 4302, "reference": reference}}
+    )
+
+    parked_row = get_session_factory()()
+    try:
+        parked = parked_row.get(Transfer, transfer.id)
+        assert parked is not None
+        assert parked.status is TransferStatus.RECONCILIATION_REQUIRED
+        detail_before = dict(parked.reconciliation_detail or {})
+    finally:
+        parked_row.close()
+
+    # The in-memory copy still says "pending". Applying its result must not win.
+    assert transfer.status is TransferStatus.PENDING
+    transfer_service.apply_result(
+        session,
+        transfer,
+        TransferResult(
+            outcome=TransferOutcome.FAILED,
+            provider_reference=reference,
+            message="stale failure that must not win",
+        ),
+    )
+    session.commit()
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.status is TransferStatus.RECONCILIATION_REQUIRED
+    assert after.reconciliation_detail == detail_before
+    ledger.assert_book_balanced(session)
+
+
+class _BlockingProvider:
+    """Wraps the fake so a provider call can be held open while a second worker runs."""
+
+    def __init__(self, inner, release: threading.Event):
+        self.inner = inner
+        self.release = release
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def initiate_transfer(self, **kwargs):
+        self.release.wait(timeout=10)
+        return self.inner.initiate_transfer(**kwargs)
+
+
+def test_two_workers_cannot_both_send_the_same_payout(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The row lock is released before the network call, so the claim covers that gap.
+
+    Both workers see the same due transfer. One wins the durable claim and its call
+    is held open; the other must find the claim and send nothing.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    # The failed first attempt is already in the log: count only what the race adds.
+    baseline = len(
+        [call for call in payment_provider.initiate_calls if call["reference"] == reference]
+    )
+
+    release = threading.Event()
+
+    def retry():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            fresh = db.get(Transfer, transfer.id)
+            assert fresh is not None
+            transfer_service.dispatch(
+                db, fresh, provider=_BlockingProvider(payment_provider, release)
+            )
+            db.commit()
+            return fresh.status.value
+        finally:
+            db.close()
+
+    timer = threading.Timer(1.5, release.set)
+    timer.start()
+    try:
+        results, errors = _in_threads([retry, retry])
+    finally:
+        timer.cancel()
+        release.set()
+
+    assert errors == [None, None], errors
+    calls = [call for call in payment_provider.initiate_calls if call["reference"] == reference]
+    assert len(calls) - baseline == 1, calls
+    assert len(results) == 2
+
+
+def test_a_transfer_under_a_live_claim_is_not_due(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The scheduler must not pick up a transfer another worker is sending."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+
+    transfer.next_attempt_at = None
+    transfer.dispatch_claimed_at = datetime.now(UTC)
+    transfer.dispatch_claimed_by = "worker-a"
+    session.commit()
+
+    due = {row.id for row in transfer_service.due_transfers(session)}
+    assert transfer.id not in due
+
+    transfer.dispatch_claimed_at = datetime.now(UTC) - timedelta(hours=1)
+    session.commit()
+
+    due = {row.id for row in transfer_service.due_transfers(session)}
+    assert transfer.id in due, "an expired claim must make the transfer dispatchable again"
+
+
+def test_a_webhook_refreshes_the_cycle_while_another_worker_holds_it(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The status update is owed by the webhook, so it waits instead of being skipped.
+
+    ``claim_cycle`` uses SKIP LOCKED: when another worker held the cycle it returned
+    nothing and the refresh vanished, leaving a settled payout on a cycle that still
+    read "partial".
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+
+    payment_provider.unknown_next = 1
+    fund_salary(client, account["account_number"], amount_kobo=2_000_000, reference="wh-hold-1")
+    session.expire_all()
+    transfer = session.scalar(sa.select(Transfer))
+    assert transfer is not None
+    assert transfer.status is TransferStatus.PROCESSING
+    cycle_id = transfer.pay_cycle_id
+    assert cycle_id is not None
+    assert session.get(PayCycle, cycle_id).status is PayCycleStatus.PARTIAL
+
+    release = threading.Event()
+    holding = threading.Event()
+
+    def hold_cycle():
+        holder = get_session_factory()()
+        try:
+            holder.execute(
+                sa.text("SELECT id FROM pay_cycles WHERE id = :id FOR UPDATE"),
+                {"id": str(cycle_id)},
+            )
+            holding.set()
+            release.wait(timeout=15)
+            holder.rollback()
+        finally:
+            holder.close()
+
+    holder_thread = threading.Thread(target=hold_cycle)
+    holder_thread.start()
+    assert holding.wait(timeout=10), "the holder never took the cycle lock"
+
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+    timer = threading.Timer(1.5, release.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        signed_paystack_webhook(
+            client,
+            {
+                "event": "transfer.success",
+                "data": {"id": 4200, "reference": transfer.provider_reference},
+            },
+        )
+        waited = time.monotonic() - started
+    finally:
+        timer.cancel()
+        release.set()
+        holder_thread.join(timeout=15)
+
+    # It must have waited for the cycle, not skipped it: a skipped refresh returns
+    # in milliseconds and leaves the status behind.
+    assert waited >= 1.0, f"the webhook did not wait for the cycle lock: {waited:.2f}s"
+
+    session.expire_all()
+    assert session.get(PayCycle, cycle_id).status is PayCycleStatus.COMPLETED
+    ledger.assert_book_balanced(session)
+
+
+# --------------------------------------------------------------------------
+# the dispatch claim: ownership, expiry and recovery
+# --------------------------------------------------------------------------
+
+
+def _claim_in_new_session(transfer_id: uuid.UUID):
+    """Claim a transfer the way a worker would, and keep the token."""
+
+    def call():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            transfer = db.get(Transfer, transfer_id)
+            assert transfer is not None
+            token = transfer_service._claim_dispatch(db, transfer)
+            db.commit()
+            return token
+        finally:
+            db.close()
+
+    return call
+
+
+def _take_over_claim(session, transfer_id: uuid.UUID) -> str:
+    """Expire a claim and take it over as one step, under the row lock.
+
+    Doing this as two transactions leaves a window in which the original worker's
+    heartbeat renews the timestamp it still holds the token for; the takeover then
+    finds a live claim and the test fails for a reason that has nothing to do with the
+    behaviour under test. Holding the row lock across the expiry and the claim closes
+    that window: the heartbeat's UPDATE waits for the lock, and when it runs the token
+    belongs to the new worker, so it matches no row and the old worker learns it lost.
+    """
+    session.execute(
+        sa.update(Transfer)
+        .where(Transfer.id == transfer_id)
+        .values(dispatch_claimed_at=datetime.now(UTC) - timedelta(hours=1))
+    )
+    locked = session.get(Transfer, transfer_id, with_for_update=True)
+    assert locked is not None
+    token = transfer_service._claim_dispatch(session, locked)
+    session.commit()
+    assert token is not None, "the takeover found a live claim it had just expired"
+    return token
+
+
+class _ObservedLease:
+    """A lease factory that records every lease and signals when one loses its claim.
+
+    Waiting on that signal is what makes a takeover test deterministic: the worker's
+    own heartbeat reports the loss, instead of the test guessing how long it takes.
+    """
+
+    def __init__(self) -> None:
+        self.instances: list = []
+        self._real = transfer_service.DispatchLease
+
+    def __call__(self, *args, **kwargs):
+        outer = self
+        real = self._real
+
+        class _Lease(real):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.lost_seen = threading.Event()
+                outer.instances.append(self)
+
+            def _beat(self) -> None:
+                super()._beat()
+                if self.lost:
+                    self.lost_seen.set()
+
+        return _Lease(*args, **kwargs)
+
+    def lost(self) -> threading.Event:
+        assert self.instances, "no lease was ever created"
+        return self.instances[0].lost_seen
+
+
+def _expire_claim(session, transfer_id: uuid.UUID) -> None:
+    """Age a claim past its lease, as a worker that died would."""
+    session.execute(
+        sa.update(Transfer)
+        .where(Transfer.id == transfer_id)
+        .values(dispatch_claimed_at=datetime.now(UTC) - timedelta(hours=1))
+    )
+    session.commit()
+
+
+def test_an_expired_worker_cannot_release_another_workers_claim(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """Only the token's owner may clear a claim.
+
+    The first worker's lease runs out while it is still thinking. A second worker
+    takes over. The first worker then finishes and tries to release "its" claim: it
+    must not clear the claim the second worker is relying on, because that would let
+    a third worker send the same payout a third time.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+
+    first_token = _claim_in_new_session(transfer.id)()
+    assert first_token is not None
+
+    _expire_claim(session, transfer.id)
+    second_token = _claim_in_new_session(transfer.id)()
+    assert second_token is not None and second_token != first_token
+
+    # The expired worker comes back and tries to release the claim it once held.
+    released = transfer_service._release_dispatch(session, transfer, first_token)
+    session.commit()
+    assert released is False
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.dispatch_claim_token == second_token
+    assert after.dispatch_claimed_at is not None
+
+
+def test_a_provider_answer_after_claim_expiry_cannot_overwrite_a_newer_attempt(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A late answer belongs to an attempt that no longer owns the row.
+
+    The claim expired, another worker took over and advanced the attempt. When the
+    first worker's answer finally arrives it must be refused, not written over the
+    newer attempt's state.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    old_attempt = transfer.attempts
+
+    # A newer worker has taken over and moved the row on.
+    session.execute(
+        sa.update(Transfer)
+        .where(Transfer.id == transfer.id)
+        .values(attempts=old_attempt + 1, status=TransferStatus.PROCESSING)
+    )
+    session.commit()
+    session.expire_all()
+    stale = session.get(Transfer, transfer.id)
+    assert stale is not None
+
+    transfer_service.apply_result(
+        session,
+        stale,
+        TransferResult(
+            outcome=TransferOutcome.SUCCESS,
+            provider_reference=stale.provider_reference,
+            message="late answer from the expired attempt",
+        ),
+        expected_attempt=old_attempt,
+    )
+    session.commit()
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.attempts == old_attempt + 1
+    assert after.status is TransferStatus.PROCESSING, after.status
+    assert after.reversal_transaction_id is not None
+
+
+def test_a_long_running_provider_request_holds_the_claim(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """While one worker's call is in flight, a second worker must not send.
+
+    The row lock is released before the network call on purpose, so the claim is the
+    only thing standing between a slow provider and a duplicate payout attempt.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    baseline = len([c for c in payment_provider.initiate_calls if c["reference"] == reference])
+    # The provider's own record for this reference, so the retry gets an answer
+    # rather than the cached failure of the first attempt.
+    payment_provider.settle(reference, TransferOutcome.SUCCESS)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowProvider:
+        """Stands in for a provider that takes its time."""
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def initiate_transfer(self, **kwargs):
+            entered.set()
+            assert release.wait(timeout=20), "the test never released the provider"
+            return self.inner.initiate_transfer(**kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    slow = _SlowProvider(payment_provider)
+
+    def send():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
+            row = db.get(Transfer, transfer.id)
+            transfer_service.dispatch(db, row, provider=slow)
+            db.commit()
+            return "sent"
+        finally:
+            db.close()
+
+    first = threading.Thread(target=send)
+    first.start()
+    assert entered.wait(timeout=20), "the first worker never reached the provider"
+
+    # The first call is still in flight and the row lock is already released.
+    second = send()
+    assert second == "sent"
+
+    release.set()
+    first.join(timeout=30)
+
+    calls = [c for c in payment_provider.initiate_calls if c["reference"] == reference]
+    assert len(calls) - baseline == 1, calls
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.status is TransferStatus.SUCCESS
+    assert after.dispatch_claim_token is None
+
+
+def test_a_duplicate_reference_is_verified_instead_of_resent(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A duplicate-reference answer is an unknown outcome, not a failure.
+
+    The provider refused our reference because it has seen it before. The payout may
+    already have moved, so the code must keep the reservation, report the outcome as
+    unknown, and settle by verifying the original rather than sending again.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    baseline = len([c for c in payment_provider.initiate_calls if c["reference"] == reference])
+
+    original = payment_provider.initiate_transfer
+
+    def duplicate(*, recipient_code, amount_minor, reference, reason):
+        # What Paystack does with a reference it has already seen.
+        payment_provider.initiate_calls.append(
+            {"recipient_code": recipient_code, "amount_minor": amount_minor,
+             "reference": reference, "reason": reason}
+        )
+        return TransferResult(
+            outcome=TransferOutcome.UNKNOWN,
+            provider_reference=reference,
+            message="duplicate reference, outcome unverified: Reference already exists",
+        )
+
+    payment_provider.initiate_transfer = duplicate
+    try:
+        db = get_session_factory()()
+        try:
+            row = db.get(Transfer, transfer.id)
+            transfer_service.dispatch(db, row, provider=payment_provider)
+            db.commit()
+        finally:
+            db.close()
+    finally:
+        payment_provider.initiate_transfer = original
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    # Not failed, and the money is still reserved rather than returned.
+    assert after.status is TransferStatus.PROCESSING, after.status
+    assert after.reversal_transaction_id is None
+
+    # The original transfer is then established by verification, not by sending again.
+    payment_provider.settle(reference, TransferOutcome.SUCCESS)
+    db = get_session_factory()()
+    try:
+        row = db.get(Transfer, transfer.id)
+        transfer_service.dispatch(db, row, provider=payment_provider)
+        db.commit()
+    finally:
+        db.close()
+
+    session.expire_all()
+    settled = session.get(Transfer, transfer.id)
+    assert settled is not None
+    assert settled.status is TransferStatus.SUCCESS
+    assert payment_provider.verify_calls.count(reference) >= 1
+    calls = [c for c in payment_provider.initiate_calls if c["reference"] == reference]
+    assert len(calls) - baseline == 1, calls
+    ledger.assert_book_balanced(session)
+
+
+class _SleepingProvider:
+    """A provider that takes longer than the lease, on purpose."""
+
+    def __init__(self, inner, seconds: float):
+        self.inner = inner
+        self.seconds = seconds
+        self.calls: list[str] = []
+        self.entered = threading.Event()
+
+    def initiate_transfer(self, **kwargs):
+        self.calls.append(kwargs["reference"])
+        self.entered.set()
+        time.sleep(self.seconds)
+        return self.inner.initiate_transfer(**kwargs)
+
+    def verify_transfer(self, reference):
+        return self.inner.verify_transfer(reference)
+
+
+def test_a_call_longer_than_the_lease_keeps_its_claim(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """The lease must expire because a worker died, not because it was slow.
+
+    With a one-second lease and a two-and-a-half-second call, a second worker
+    arriving after the original lease would have taken over had the claim simply
+    aged. The heartbeat renews it, so the second worker sends nothing.
+    """
+    from app.core.config import get_settings
+
+    account = _account(client, bvn_user)
+    make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": make_beneficiary(bvn_user)["id"],
+          "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+
+    monkeypatch.setattr(get_settings(), "transfer_dispatch_lease_seconds", 1)
+    provider = _SleepingProvider(payment_provider, 2.5)
+
+    def worker():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
+            held = db.get(Transfer, transfer.id)
+            transfer_service.dispatch(db, held, provider=provider)
+            db.commit()
+            return held.status.value
+        finally:
+            db.close()
+
+    first = threading.Thread(target=worker)
+    first.start()
+    assert provider.entered.wait(timeout=10), "the provider call never started"
+
+    # Past the original lease, while the first call is still in flight.
+    time.sleep(1.6)
+    second_status = worker()
+    first.join(timeout=20)
+
+    assert len(provider.calls) == 1, provider.calls
+    assert second_status in {"pending", "processing"}, second_status
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after.status is TransferStatus.SUCCESS
+
+
+def test_a_claim_taken_over_cannot_apply_its_old_answer(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """The token, not the attempt number, decides ownership.
+
+    A takeover that has not yet advanced the attempt is exactly the case the
+    attempt guard cannot see, so the answer of the worker that lost its claim must
+    be refused by the token alone.
+    """
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+
+    worker_a = get_session_factory()()
+    try:
+        mine = worker_a.get(Transfer, transfer.id)
+        token_a = transfer_service._claim_dispatch(worker_a, mine)
+        assert token_a is not None
+        worker_a.commit()
+
+        # A's lease expires and B takes the claim over. Attempts do not move.
+        mine.dispatch_claimed_at = datetime.now(UTC) - timedelta(hours=1)
+        worker_a.commit()
+
+        worker_b = get_session_factory()()
+        try:
+            theirs = worker_b.get(Transfer, transfer.id)
+            token_b = transfer_service._claim_dispatch(worker_b, theirs)
+            assert token_b is not None and token_b != token_a
+            worker_b.commit()
+        finally:
+            worker_b.close()
+
+        # A's answer arrives late and must change nothing.
+        session.expire_all()
+        stale = session.get(Transfer, transfer.id)
+        applied = transfer_service.apply_result(
+            session,
+            stale,
+            TransferResult(
+                outcome=TransferOutcome.SUCCESS,
+                provider_reference=reference,
+                message="late answer from the superseded claim",
+            ),
+            expected_token=token_a,
+        )
+        session.commit()
+        assert applied.status is TransferStatus.PENDING
+
+        session.expire_all()
+        after = session.get(Transfer, transfer.id)
+        assert after.status is TransferStatus.PENDING
+        assert after.reversal_transaction_id is not None
+        assert after.dispatch_claim_token == token_b
+    finally:
+        worker_a.close()
+
+
+def test_a_worker_that_crashes_mid_dispatch_is_recovered(
+    client, bvn_user, session, make_beneficiary, payment_provider
+):
+    """A claim left behind by a dead worker must expire, not strand the payout."""
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+
+    token = _claim_in_new_session(transfer.id)()
+    assert token is not None
+    session.expire_all()
+    claimed = session.get(Transfer, transfer.id)
+    assert claimed is not None
+    claimed.next_attempt_at = None
+    session.commit()
+
+    # A claim that is still live keeps the transfer out of the queue.
+    due = {t.id for t in transfer_service.due_transfers(session)}
+    assert transfer.id not in due
+
+    # The worker is dead: no release, no answer. The lease expires and the next
+    # worker picks it up.
+    _expire_claim(session, transfer.id)
+    due = {t.id for t in transfer_service.due_transfers(session)}
+    assert transfer.id in due
+
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+    db = get_session_factory()()
+    try:
+        row = db.get(Transfer, transfer.id)
+        transfer_service.dispatch(db, row, provider=payment_provider)
+        db.commit()
+    finally:
+        db.close()
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.status is TransferStatus.SUCCESS
+    assert after.dispatch_claim_token is None
+    assert after.dispatch_claimed_at is None
+    ledger.assert_book_balanced(session)
+
+
+def test_a_heartbeat_that_cannot_reach_the_database_refuses_the_answer(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """An unconfirmed lease is a lost claim, not a held one.
+
+    The provider call outlives the lease and every renewal fails, so the worker can
+    never prove it still owns the transfer. It must discard its own answer: applying
+    it would write over whatever the next worker has done in the meantime.
+    """
+    import app.db.session as db_session
+    from app.core.config import get_settings
+
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+
+    monkeypatch.setattr(get_settings(), "transfer_dispatch_lease_seconds", 1)
+
+    class _NoDatabase:
+        """Every renewal attempt fails, as an unreachable database would."""
+
+        def __call__(self, *args, **kwargs):
+            raise RuntimeError("database unreachable")
+
+    monkeypatch.setattr(db_session, "get_session_factory", _NoDatabase())
+
+    provider = _SleepingProvider(payment_provider, 2.0)
+    db = get_session_factory()()
+    try:
+        row = db.get(Transfer, transfer.id)
+        transfer_service.dispatch(db, row, provider=provider)
+        db.commit()
+    finally:
+        db.close()
+
+    assert len(provider.calls) == 1, provider.calls
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    # The answer was discarded, and the reservation is untouched rather than reversed.
+    assert after.status is TransferStatus.PENDING, after.status
+    assert after.reversal_transaction_id is None
+    ledger.assert_book_balanced(session)
+
+
+def test_a_worker_that_lost_its_claim_mid_send_discards_the_answer(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """A takeover during the call makes the first worker's answer worthless."""
+    from app.core.config import get_settings
+
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    payment_provider.settle(transfer.provider_reference, TransferOutcome.SUCCESS)
+    monkeypatch.setattr(get_settings(), "transfer_dispatch_lease_seconds", 1)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _HeldProvider:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def initiate_transfer(self, **kwargs):
+            entered.set()
+            assert release.wait(timeout=20)
+            return self.inner.initiate_transfer(**kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    def worker():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
+            row = db.get(Transfer, transfer.id)
+            transfer_service.dispatch(db, row, provider=_HeldProvider(payment_provider))
+            db.commit()
+        finally:
+            db.close()
+
+    lease = _ObservedLease()
+    monkeypatch.setattr(transfer_service, "DispatchLease", lease)
+
+    first = threading.Thread(target=worker)
+    first.start()
+    assert entered.wait(timeout=15), "the provider call never started"
+
+    # The claim is taken over while the first call is still open, atomically.
+    token_b = _take_over_claim(session, transfer.id)
+
+    # Wait for the first worker's own heartbeat to report the loss, rather than
+    # sleeping for a guessed interval, then let its call return.
+    assert lease.lost().wait(timeout=15), "the first worker never noticed it lost the claim"
+    release.set()
+    first.join(timeout=20)
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.dispatch_claim_token == token_b
+    assert after.status is not TransferStatus.SUCCESS, "the superseded answer was applied"
+
+
+def test_a_superseded_worker_cannot_apply_a_verification(
+    client, bvn_user, session, make_beneficiary, payment_provider, monkeypatch
+):
+    """The verify branch is as strict as the send branch.
+
+    A verification answer is a provider result like any other: if the claim was taken
+    over while it was in flight, the old worker applies nothing and releases nothing.
+    """
+    from app.core.config import get_settings
+
+    account = _account(client, bvn_user)
+    beneficiary = make_beneficiary(bvn_user)
+    _rule(
+        client,
+        bvn_user,
+        [{"target_type": "beneficiary", "target_id": beneficiary["id"], "percentage": "100.00"}],
+    )
+    transfer = _failed_once_transfer(client, session, payment_provider, account["account_number"])
+    reference = transfer.provider_reference
+    payment_provider.settle(reference, TransferOutcome.SUCCESS)
+
+    # An unknown outcome leaves the transfer processing, so dispatch verifies.
+    session.execute(
+        sa.update(Transfer)
+        .where(Transfer.id == transfer.id)
+        .values(status=TransferStatus.PROCESSING)
+    )
+    session.commit()
+    session.expire_all()
+    monkeypatch.setattr(get_settings(), "transfer_dispatch_lease_seconds", 1)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _HeldVerify:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def verify_transfer(self, ref):
+            entered.set()
+            assert release.wait(timeout=20)
+            return self.inner.verify_transfer(ref)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    def worker():
+        db = get_session_factory()()
+        try:
+            db.execute(sa.text("SET LOCAL lock_timeout = '10s'"))
+            row = db.get(Transfer, transfer.id)
+            transfer_service.dispatch(db, row, provider=_HeldVerify(payment_provider))
+            db.commit()
+        finally:
+            db.close()
+
+    lease = _ObservedLease()
+    monkeypatch.setattr(transfer_service, "DispatchLease", lease)
+
+    first = threading.Thread(target=worker)
+    first.start()
+    assert entered.wait(timeout=15), "the verification never started"
+
+    token_b = _take_over_claim(session, transfer.id)
+    assert lease.lost().wait(timeout=15), "the first worker never noticed it lost the claim"
+    release.set()
+    first.join(timeout=20)
+
+    session.expire_all()
+    after = session.get(Transfer, transfer.id)
+    assert after is not None
+    assert after.status is TransferStatus.PROCESSING, after.status
+    assert after.dispatch_claim_token == token_b, "the superseded worker cleared a live claim"
+    ledger.assert_book_balanced(session)

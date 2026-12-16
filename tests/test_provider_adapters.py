@@ -129,6 +129,79 @@ def test_rejected_transfer_is_failed_with_a_message():
     assert "insufficient" in (result.message or "")
 
 
+def test_a_duplicate_transfer_reference_is_unknown_not_failed():
+    """Paystack refuses a reference it has already seen. That is not a failed payout.
+
+    The original instruction may have moved money, and the reference is our
+    idempotency key, so the only safe reading is unknown: the caller must verify the
+    original transfer by reference instead of sending again.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"status": False, "message": "Reference already exists on a transfer"},
+        )
+
+    result = _paystack(handler).initiate_transfer(
+        recipient_code="RCP_1", amount_minor=1000, reference="ref-dup", reason="x"
+    )
+    assert result.outcome is TransferOutcome.UNKNOWN
+    assert "duplicate" in (result.message or "").lower()
+    assert result.provider_reference == "ref-dup"
+
+
+def test_a_duplicate_transaction_reference_is_also_unknown():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, json={"status": False, "message": "Duplicate Transaction Reference"}
+        )
+
+    result = _paystack(handler).initiate_transfer(
+        recipient_code="RCP_1", amount_minor=1000, reference="ref-dup-2", reason="x"
+    )
+    assert result.outcome is TransferOutcome.UNKNOWN
+
+
+def test_a_structured_duplicate_code_is_unknown_without_reading_the_message():
+    """A code, where the provider sends one, decides it on its own.
+
+    The message here deliberately says nothing about a reference, so only the
+    structured field can produce the answer.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"status": False, "message": "request refused", "code": "duplicate_reference"},
+        )
+
+    result = _paystack(handler).initiate_transfer(
+        recipient_code="RCP_1", amount_minor=1000, reference="ref-dup-1", reason="x"
+    )
+    assert result.outcome is TransferOutcome.UNKNOWN
+    assert "unverified" in (result.message or "")
+
+
+def test_an_unrelated_rejection_that_mentions_duplicate_is_still_failed():
+    """Narrow matching: the word alone must not turn a refusal into an unknown.
+
+    Treating every rejection that happens to say "duplicate" as a duplicate
+    reference would keep reservations alive for a payout that never left.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400, json={"status": False, "message": "duplicate storefront name is taken"}
+        )
+
+    result = _paystack(handler).initiate_transfer(
+        recipient_code="RCP_1", amount_minor=1000, reference="ref-dup-2", reason="x"
+    )
+    assert result.outcome is TransferOutcome.FAILED
+    assert "storefront" in (result.message or "")
+
+
 def test_verify_of_unknown_reference_is_failed():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"status": False, "message": "not found"})
