@@ -28,8 +28,11 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"])
         "Signed with HMAC-SHA512 of the exact request body, keyed with the secret key "
         "and sent in `X-Paystack-Signature`. Amounts in the payload are kobo. "
         "Handled events: `charge.success` (a salary arrived), `transfer.success`, "
-        "`transfer.failed`, `transfer.reversed`. A replayed delivery is acknowledged "
-        "with `duplicate: true` and not processed again."
+        "`transfer.failed`, `transfer.reversed`. A replayed delivery of an event that "
+        "has already been processed is acknowledged with `duplicate: true` and not "
+        "processed again. A delivery that fails for a reason that may pass, such as a "
+        "deadlock, is answered with 503 and the same event may be delivered again: "
+        "the stored event is then picked up and finished rather than ignored."
     ),
     openapi_extra={
         "requestBody": {
