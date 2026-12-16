@@ -24,6 +24,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.db_errors import is_lock_contention
 from app.core.errors import Conflict, NotFound, ValidationError
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import (
@@ -635,6 +636,12 @@ def _backoff(attempts: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=delay)
 
 
+# How long one heartbeat will wait for the cycle before skipping a beat. Short on
+# purpose: the beat exists to keep a live claim from expiring, not to queue behind
+# another transaction.
+HEARTBEAT_LOCK_TIMEOUT_MS = 2_000
+
+
 class DispatchLease:
     """Keep one worker's dispatch claim alive while its provider call runs.
 
@@ -649,10 +656,18 @@ class DispatchLease:
     own an attempt it has lost. ``lost`` then tells the caller its answer is stale.
     """
 
-    def __init__(self, transfer_id: uuid.UUID, token: str, *, lease_seconds: float) -> None:
+    def __init__(
+        self,
+        transfer_id: uuid.UUID,
+        token: str,
+        *,
+        lease_seconds: float,
+        lock_timeout_ms: int = HEARTBEAT_LOCK_TIMEOUT_MS,
+    ) -> None:
         self.transfer_id = transfer_id
         self.token = token
         self.interval = max(lease_seconds / 3.0, 0.05)
+        self.lock_timeout_ms = lock_timeout_ms
         self.lost = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -677,6 +692,22 @@ class DispatchLease:
             session = None
             try:
                 session = get_session_factory()()
+                # The claim lives on the transfer row, but that row is also what a
+                # webhook waits for while it holds the cycle. Renewing it from a bare
+                # UPDATE would put this heartbeat on the wrong side of the global
+                # order and let it deadlock with a webhook, so it takes the cycle
+                # first like every other writer of these two tables.
+                cycle_id = session.scalar(
+                    sa.select(Transfer.pay_cycle_id).where(Transfer.id == self.transfer_id)
+                )
+                if cycle_id is not None:
+                    # A held cycle must make this beat skip, not stall: the beat is
+                    # an optimisation on top of the claim, and waiting for a cycle
+                    # would hold the connection while telling us nothing new.
+                    session.execute(
+                        sa.text(f"SET LOCAL lock_timeout = '{int(self.lock_timeout_ms)}ms'")
+                    )
+                    lock_cycle(session, cycle_id)
                 renewed = session.execute(
                     sa.update(Transfer)
                     .where(
@@ -689,7 +720,17 @@ class DispatchLease:
                 if renewed.rowcount != 1:
                     self.lost = True
                     return
-            except Exception:  # noqa: BLE001 - cannot confirm, so the claim is lost
+            except Exception as exc:  # noqa: BLE001 - see the two cases below
+                if session is not None:
+                    session.rollback()
+                if is_lock_contention(exc):
+                    # The cycle was held for longer than the beat would wait, or this
+                    # beat lost a lock race. Neither says anything about ownership,
+                    # so it is skipped rather than surrendered: the next beat renews
+                    # the claim, and a real takeover still shows up as a zero-row
+                    # update. Only a beat that reached the row and found another
+                    # token may conclude the claim is gone.
+                    continue
                 # A beat that cannot reach the database confirms nothing. Treating an
                 # unconfirmed lease as still owned is how a stale provider answer gets
                 # written over a newer attempt, so the conservative reading is that
