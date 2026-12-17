@@ -65,6 +65,31 @@ Tests: `test_logs_redact_secrets_by_key_fragment`,
 restart a broken instance. `/health/ready` performs a `SELECT 1`; the blueprint now
 health-checks that path.
 
+## Authorization boundary: running work versus deciding money moved
+
+`X-Internal-Secret` authenticates the scheduler. That is a service credential: it may
+trigger due work and retry a payout under the same reference, but it may not decide that a
+parked payout is booked. That decision has a person's name on it. Sharing one secret
+between the two would let the cron job, or anything that can read the cron secret, book a
+payout and sign it with somebody's name.
+
+| Route | Authority | What it may do |
+|---|---|---|
+| `POST /internal/jobs/tick` | `X-Internal-Secret` | Run due work, retry under the same reference |
+| `GET /internal/reconciliations` | operator bearer token | Read open cases and their evidence |
+| `POST /internal/reconciliations/{id}` | operator bearer token | Book or leave a parked payout |
+
+* The operator name is resolved from the token, so a request cannot attribute a decision
+  to somebody else. `RECONCILIATION_OPERATORS` holds one token per person; each is
+  revocable alone.
+* Tokens are compared in constant time against every configured token, including after a
+  match, so timing does not reveal which token was close.
+* With no operators configured, both endpoints refuse everything. Live mode also refuses
+  to boot without at least one.
+* The audit trail records the authenticated name. A test asserts a second operator's
+  decision is attributed to the second operator even when the request claims otherwise,
+  and another asserts the scheduler secret is refused here.
+
 ## Verified as already correct
 
 | Area | Control |

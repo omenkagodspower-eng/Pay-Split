@@ -188,6 +188,14 @@ def due_counts(session: Session) -> dict:
             )
             or 0
         ),
+        "transfers_needing_reconciliation": int(
+            session.scalar(
+                sa.select(sa.func.count())
+                .select_from(Transfer)
+                .where(Transfer.status == TransferStatus.RECONCILIATION_REQUIRED)
+            )
+            or 0
+        ),
         "open_transfers": int(
             session.scalar(
                 sa.select(sa.func.count())

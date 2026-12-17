@@ -81,7 +81,7 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     provider_transfer_code: Mapped[str | None] = mapped_column(sa.String(64))
     status: Mapped[TransferStatus] = mapped_column(
-        enum_column(TransferStatus, "transfer_status", 16),
+        enum_column(TransferStatus, "transfer_status", 32),
         nullable=False,
         default=TransferStatus.PENDING,
         server_default=TransferStatus.PENDING.value,
@@ -92,14 +92,30 @@ class Transfer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ledger_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
     )
+    # A late success is never booked automatically: no provider call can prove a
+    # single collection account still holds the money. The transfer lands here with
+    # the evidence and both ledger references, and a person decides.
+    reconciliation_detail: Mapped[dict | None] = mapped_column(JSONB)
     # Set when a confirmed failure returns the committed funds to the collection
     # account. Both postings stay in the ledger: the audit trail keeps the attempt.
     reversal_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.Uuid(as_uuid=True), sa.ForeignKey("ledger_transactions.id")
     )
+    # A durable claim on the next provider call. The row lock serialises two workers,
+    # but the lock is released before the call; without this, the second worker would
+    # take the lock and send the same payout again. The claim is written before the
+    # lock is released and cleared when the answer is applied, and it expires so a
+    # worker that dies mid-send does not strand the transfer.
+    dispatch_claimed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    dispatch_claimed_by: Mapped[str | None] = mapped_column(sa.String(64))
+    # The claim's identity. A worker may only clear or act on the claim it took: an
+    # expired worker whose lease was taken over holds a token nobody accepts any
+    # more, so it cannot release, or overwrite, the newer worker's claim.
+    dispatch_claim_token: Mapped[str | None] = mapped_column(sa.String(64))
 
     __table_args__ = (
         sa.CheckConstraint("amount_minor > 0", name="transfer_amount_positive"),
         sa.CheckConstraint("attempts >= 0", name="attempts_non_negative"),
         sa.Index("ix_transfers_status_next_attempt", "status", "next_attempt_at"),
+        sa.Index("ix_transfers_dispatch_claim", "status", "dispatch_claimed_at"),
     )

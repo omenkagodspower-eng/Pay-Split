@@ -75,7 +75,23 @@ class ProviderUnavailable(Exception):
 
 
 class ProviderRejected(Exception):
-    """The provider answered and refused the request."""
+    """The provider answered and refused the request.
+
+    The status code and the parsed body are carried alongside the message so a
+    caller can identify a rejection structurally where the provider supports it,
+    instead of matching on prose that can change without notice.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        payload: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload or {}
 
 
 class PaymentProvider(Protocol):

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.enums import PayCycleStatus, TransferStatus
 
@@ -58,3 +59,23 @@ class WebhookAck(BaseModel):
     status: str
     duplicate: bool = False
     detail: dict | None = None
+
+
+class TransferReconciliationOut(BaseModel):
+    transfer_id: str
+    status: TransferStatus
+    amount_minor: int
+    provider_reference: str
+    detail: dict | None
+    changed: bool
+
+
+class TransferReconciliationIn(BaseModel):
+    """No operator field: the name comes from the authenticated token.
+
+    Accepting a name here would let any caller attribute a financial decision to
+    somebody else.
+    """
+
+    decision: Literal["restore_commitment", "leave_unresolved"]
+    note: str = Field(min_length=4, max_length=500)

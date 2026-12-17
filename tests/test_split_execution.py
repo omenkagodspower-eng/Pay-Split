@@ -244,12 +244,24 @@ def test_partial_failure_keeps_the_failed_half_in_the_collection_account(
 
     transfer = session.scalar(sa.select(Transfer))
     assert transfer is not None
-    # The first attempt failed before any money was committed, so there is nothing
-    # to reverse, and a retry is scheduled rather than a write-off.
+    # The funds were reserved before the provider was called, so the failed attempt
+    # is visible as a commitment and its reversal rather than as nothing at all. The
+    # money is back, and a retry is scheduled rather than a write-off.
     assert transfer.status is TransferStatus.PENDING
     assert transfer.attempts == 1
-    assert transfer.ledger_transaction_id is None
-    assert transfer.reversal_transaction_id is None
+    assert transfer.ledger_transaction_id is not None
+    assert transfer.reversal_transaction_id is not None
+    # The reservation is committed before the provider is called, so the payout and
+    # its reversal are two committed facts, not one uncommitted one. Commit the test
+    # session before reading through the API, or it sees the reservation without the
+    # reversal that returned it.
+    session.commit()
+    body = client.get("/api/v1/collection-account", headers=bvn_user).json()
+    assert body["balance_minor"] == 1_000_000, (
+        body,
+        transfer.status,
+        transfer.attempts,
+    )
 
     # Exhaust the retry budget; every attempt reuses the same reference.
     for _ in range(3):
@@ -267,9 +279,16 @@ def test_partial_failure_keeps_the_failed_half_in_the_collection_account(
     assert cycle.status is PayCycleStatus.PARTIAL
     # The wallet half went through; the beneficiary half never left.
     assert _wallet_balance(client, bvn_user) == 1_000_000
-    assert (
-        client.get("/api/v1/collection-account", headers=bvn_user).json()["balance_minor"]
-        == 1_000_000
+    # The reservation is committed before the provider is called, so the payout and
+    # its reversal are two committed facts, not one uncommitted one. Commit the test
+    # session before reading through the API, or it sees the reservation without the
+    # reversal that returned it.
+    session.commit()
+    body = client.get("/api/v1/collection-account", headers=bvn_user).json()
+    assert body["balance_minor"] == 1_000_000, (
+        body,
+        transfer.status,
+        transfer.attempts,
     )
     assert execution_service.reconcile(session, cycle)["balanced"] is True
     ledger.assert_book_balanced(session)

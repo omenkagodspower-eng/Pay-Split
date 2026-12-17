@@ -218,8 +218,33 @@ def execute_cycle(
 
     report.unallocated_minor = plan.unallocated_minor
 
-    # Funds first: nothing is posted against money that is not there.
-    available = collection_service.collection_balance(session, account)
+    wallet_allocations = [
+        allocation
+        for allocation in plan.allocations
+        if allocation.target_type is SplitTargetType.WALLET
+    ]
+    beneficiary_allocations = [
+        allocation
+        for allocation in plan.allocations
+        if allocation.target_type is SplitTargetType.BENEFICIARY
+    ]
+
+    # Global lock order: cycle (claimed above), transfer, collection account, wallet.
+    # A payout row this cycle already has is locked *before* the account is touched,
+    # so execution never waits for a transfer row while holding the account. A retry
+    # and a decision take the transfer first and the account second; holding them in
+    # the other order here is the inversion those two deadlock against.
+    existing = transfer_service.lock_transfers_for_cycle(
+        session, cycle, [allocation.key for allocation in beneficiary_allocations]
+    )
+
+    # Funds next, and before any movement: nothing is posted against money that is
+    # not there. The account is locked before the balance is read, so a competing
+    # execution or a reconciliation decision on the same account cannot read the
+    # same balance and spend it twice. Wallets are locked after it, never before.
+    account_id = collection_service.collection_ledger_account_id(account)
+    ledger.lock_account(session, account_id)
+    available = ledger.account_balance(session, account_id)
     if available < plan.allocated_minor:
         return _fail(
             session,
@@ -249,17 +274,6 @@ def execute_cycle(
             )
             return _fail(session, cycle, report, f"disbursement blocked: {exc.message}")
 
-    wallet_allocations = [
-        allocation
-        for allocation in plan.allocations
-        if allocation.target_type is SplitTargetType.WALLET
-    ]
-    beneficiary_allocations = [
-        allocation
-        for allocation in plan.allocations
-        if allocation.target_type is SplitTargetType.BENEFICIARY
-    ]
-
     for allocation in wallet_allocations:
         wallet = session.get(Wallet, allocation.target_id)
         if wallet is None:
@@ -275,19 +289,31 @@ def execute_cycle(
             }
         )
 
+    reserved: list = []
     for allocation in beneficiary_allocations:
-        transfer = transfer_service.create_transfer(
+        transfer = existing.get(
+            transfer_service.reference_for(cycle.id, allocation.key)
+        ) or transfer_service.create_transfer(
             session,
             cycle=cycle,
             beneficiary_id=allocation.target_id,
             amount_minor=allocation.amount_minor,
             item_key=allocation.key,
         )
+        reserved.append(transfer_service.reserve_commitment(session, transfer, cycle))
+
+    # Commit while still holding the account lock, then let it go. A provider call
+    # can take seconds and its webhook needs this same account to reverse a failure,
+    # so the lock is released before any network work starts. The money is already
+    # reserved by then, which is what stops a second worker spending it.
+    session.commit()
+
+    for transfer in reserved:
         transfer = transfer_service.dispatch(session, transfer, provider=provider, cycle=cycle)
         report.transfers.append(
             {
                 "transfer_id": str(transfer.id),
-                "beneficiary_id": str(allocation.target_id),
+                "beneficiary_id": str(transfer.beneficiary_id),
                 "amount_minor": transfer.amount_minor,
                 "status": transfer.status.value,
                 "reference": transfer.provider_reference,
@@ -354,14 +380,22 @@ def refresh_cycle_status(session: Session, cycle: PayCycle) -> PayCycleStatus:
         for t in transfers
         if t.status in (TransferStatus.PENDING, TransferStatus.PROCESSING)
     ]
+    needs_review = [
+        t for t in transfers if t.status is TransferStatus.RECONCILIATION_REQUIRED
+    ]
     if len(succeeded) == len(transfers):
         cycle.status = PayCycleStatus.COMPLETED
         cycle.failure_reason = None
-    elif succeeded or open_:
+    elif succeeded or open_ or needs_review:
         cycle.status = PayCycleStatus.PARTIAL
-        cycle.failure_reason = (
-            f"{len(failed)} transfer(s) could not be completed" if failed else "payouts in progress"
-        )
+        if needs_review:
+            cycle.failure_reason = (
+                f"{len(needs_review)} payout(s) need reconciliation"
+            )
+        elif failed:
+            cycle.failure_reason = f"{len(failed)} transfer(s) could not be completed"
+        else:
+            cycle.failure_reason = "payouts in progress"
     else:
         cycle.status = PayCycleStatus.FAILED
         cycle.failure_reason = f"{len(failed)} transfer(s) could not be completed"
