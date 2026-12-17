@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     db_max_overflow: int = 5
     db_echo: bool = False
 
+    # The readiness probe's bounds. Both are small on purpose: the probe runs inside a
+    # health check, so a slow database must not hold the answer open. Two seconds is
+    # libpq's own minimum for connect_timeout, and it is sized for a single-host Neon
+    # pooled URL. A multi-host string is refused rather than multiplied by this value.
+    health_connect_timeout_s: int = Field(default=2, ge=2)
+    health_probe_timeout_ms: int = Field(default=1500, ge=100, le=5000)
+
     jwt_secret: str = Field(..., min_length=32)
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 15
@@ -71,6 +78,22 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     cors_origins: list[str] = Field(default_factory=list)
+
+    @field_validator("database_url")
+    @classmethod
+    def _no_connect_timeout_in_the_url(cls, value: str) -> str:
+        """Refuse a URL that carries its own connect_timeout.
+
+        psycopg merges the URL's conninfo with the keyword arguments the probe passes,
+        so a duplicate would make it impossible to say which bound is in force. The
+        probe's two seconds has to be the only one.
+        """
+        lowered = value.lower()
+        if "connect_timeout" in lowered:
+            raise ValueError(
+                "DATABASE_URL must not set connect_timeout; the readiness probe sets it"
+            )
+        return value
 
     @field_validator("cors_origins", mode="before")
     @classmethod

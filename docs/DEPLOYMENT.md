@@ -104,6 +104,57 @@ Nothing that matters is held in memory:
 Verify after a restart: `GET /health/ready`, then `POST /internal/jobs/tick` and confirm
 `cycles_recovered` and `transfers_processed` behave as expected.
 
+## Health endpoints
+
+The two endpoints answer different questions, and only one of them touches the database.
+
+| Endpoint | Question | Database | Failure |
+|---|---|---|---|
+| `GET /health` | is the process up with its configuration loaded? | no, never | none; it cannot fail on the database |
+| `GET /health/ready` | is the process up **and** does the database answer? | yes, bounded | HTTP 503 with `database: unreachable` |
+
+**Render polls `/health`, not `/health/ready`.** That is deliberate. A database outage is
+not mended by restarting the application, so a restart loop would add noise to an outage
+without shortening it. `/health` therefore reports `database: null` rather than claiming a
+check it did not make, and `/health/ready` is a signal for an operator and for staging
+verification.
+
+Deploy-time gating is unaffected: `scripts/start.sh` runs `alembic upgrade head` before the
+server starts, so a deploy against an unreachable database still fails at boot.
+
+**A readiness 503 means the database, not the application.** The body says which:
+`database: unreachable` (it did not answer within the bounds) or `database: misconfigured`
+(`DATABASE_URL` names more than one host, so `connect_timeout` would apply to each of them
+in turn and the check could not finish inside its deadline). Nothing polls this endpoint
+automatically, and it must not be used as a keep-alive: see the note on Neon below.
+
+### Bounds on the readiness probe
+
+The probe is bounded at every stage it can be, because a health check that hangs is a
+failed health check:
+
+| Stage | Bound | How |
+|---|---|---|
+| pool acquisition | none needed | the probe uses `NullPool`, so there is no pool to wait for |
+| TCP + TLS to Neon | `HEALTH_CONNECT_TIMEOUT_S`, default 2s | libpq `connect_timeout` |
+| the query | `HEALTH_PROBE_TIMEOUT_MS`, default 1500ms | `SET LOCAL statement_timeout` on the probe's own transaction |
+
+Name resolution is the one stage that is **not** bounded: it happens before
+`connect_timeout` starts counting. It is normally cached and fast. Pinning an address with
+`hostaddr` would trade that rare latency for a certificate and address-rotation problem, so
+it is deliberately not done.
+
+`DATABASE_URL` must not carry its own `connect_timeout`; the app refuses to start if it
+does, because psycopg would merge the two and neither bound could be trusted.
+
+### Neon, compute hours, and why readiness is not a keep-alive
+
+Any check that touches the database keeps the Neon compute from reaching its idle suspend.
+Polling `/health/ready` frequently would therefore turn a suspend-when-idle project into an
+always-on one and consume the plan's monthly compute allowance. Do not add automated
+readiness monitoring, and do not use this endpoint as a warm-up call, until the Neon plan
+and its current usage have been reviewed.
+
 ## Configuration reference
 
 | Variable | Required | Notes |
@@ -120,6 +171,8 @@ Verify after a restart: `GET /health/ready`, then `POST /internal/jobs/tick` and
 | `TRANSFER_RETRY_BACKOFF_SECONDS` | no | default 60 |
 | `JOB_STALE_SECONDS` | no | default 300 |
 | `MAX_SPLIT_AMOUNT_MINOR` | no | default 5,000,000,000 kobo |
+| `HEALTH_CONNECT_TIMEOUT_S` | no | default 2; libpq's minimum, applied per host |
+| `HEALTH_PROBE_TIMEOUT_MS` | no | default 1500; bounds the readiness query |
 
 `PROVIDER_MODE=live` validates its keys at startup and fails fast rather than at the
 first payment.
@@ -129,7 +182,8 @@ first payment.
 | Symptom | Cause | Action |
 |---|---|---|
 | Service restarts in a loop | Missing `JWT_SECRET` or `DATABASE_URL`, or `PROVIDER_MODE=live` with a missing key | Read the boot log; the message names the variable |
-| `/health/ready` reports `unreachable` | Neon suspended, wrong connection string, or missing `sslmode` | Check the string, wake the project, redeploy |
+| `/health/ready` answers 503 with `unreachable` | Neon suspended, wrong connection string, or missing `sslmode` | Check the string, wake the project, redeploy. `/health` still answers 200: Render does not restart for this, by design |
+| `/health/ready` answers 503 with `misconfigured` | `DATABASE_URL` names more than one host | Use the single pooled Neon string; see Health endpoints |
 | Webhook returns 401 | Signature mismatch | Confirm the signing secret is the Paystack **secret key**, and that nothing rewrites the body |
 | Webhook returns 502 | Provider failure inside a handler | The event is stored as `failed` with an error; find the log line by request id |
 | Salary not split | No active rule, or the user is unverified | `GET /pay-cycles` shows `failure_reason` |
@@ -140,6 +194,6 @@ first payment.
 |---|---|
 | Dockerfile, start script, blueprint | Ready |
 | Migrations `0001`–`0003` | Apply and roll back cleanly |
-| Health and readiness | Implemented and tested |
+| Health and readiness | Implemented and tested; Render polls `/health` |
 | Scheduler cron | Ready, needs two repository secrets |
 | Live deployment | **Blocked: no Render or Neon account, no sandbox keys** |
