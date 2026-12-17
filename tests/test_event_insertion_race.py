@@ -28,18 +28,19 @@ def _payload(identifier: str) -> dict:
     return {"event": "charge.success", "data": {"id": identifier}}
 
 
-def _competing_row(key: str) -> WebhookEvent:
+def _competing_row(key: str, identifier: str) -> WebhookEvent:
+    """The row the other transaction holds, keyed the way store_event keys it."""
     return WebhookEvent(
         provider="paystack",
         provider_event_id=key,
         event_type="charge.success",
         signature_verified=True,
         status=WebhookStatus.RECEIVED,
-        payload=_payload(key.split(":")[-1]),
+        payload=_payload(identifier),
     )
 
 
-def _store_in_a_thread(key: str) -> dict:
+def _store_in_a_thread(identifier: str) -> dict:
     """Run store_event on its own session in another thread, and report the result."""
     result: dict = {}
 
@@ -50,7 +51,7 @@ def _store_in_a_thread(key: str) -> dict:
                 session,
                 provider="paystack",
                 event_type="charge.success",
-                payload=_payload(key.split(":")[-1]),
+                payload=_payload(identifier),
                 signature_verified=True,
             )
             result["created"] = created
@@ -99,13 +100,14 @@ def test_the_database_decides_duplicates_at_read_committed(session):
 
 def test_an_insert_that_loses_to_a_commit_adopts_the_winner(session):
     """The loser reports the committed row instead of raising."""
-    key = "charge.success:race-commit"
+    identifier = "race-commit"
+    key = webhook_service._event_key("charge.success", {"id": identifier})
     other = get_session_factory()()
     try:
-        other.add(_competing_row(key))
+        other.add(_competing_row(key, identifier))
         other.flush()  # holds the unique index entry, uncommitted
 
-        runner = _store_in_a_thread(key)
+        runner = _store_in_a_thread(identifier)
         _wait_until_it_blocks(runner["thread"], session)
         assert runner["thread"].is_alive(), "the insert did not wait for the open row"
 
@@ -127,13 +129,14 @@ def test_an_insert_that_loses_to_a_commit_adopts_the_winner(session):
 
 def test_an_insert_that_loses_to_a_rollback_creates_the_row(session):
     """A competing insert that is abandoned leaves the event to us."""
-    key = "charge.success:race-rollback"
+    identifier = "race-rollback"
+    key = webhook_service._event_key("charge.success", {"id": identifier})
     other = get_session_factory()()
     try:
-        other.add(_competing_row(key))
+        other.add(_competing_row(key, identifier))
         other.flush()
 
-        runner = _store_in_a_thread(key)
+        runner = _store_in_a_thread(identifier)
         _wait_until_it_blocks(runner["thread"], session)
 
         other.rollback()  # the competing row never existed

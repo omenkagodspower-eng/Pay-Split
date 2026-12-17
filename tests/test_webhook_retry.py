@@ -17,7 +17,9 @@ import threading
 
 import psycopg
 import sqlalchemy as sa
+from fastapi.testclient import TestClient
 
+from app.main import app
 from app.models.cycle import PayCycle, Transfer
 from app.models.enums import PayCycleStatus, WebhookStatus
 from app.models.ledger import LedgerTransaction
@@ -197,7 +199,11 @@ def test_concurrent_deliveries_do_not_process_the_same_event_at_once(
     lock = threading.Lock()
 
     def deliver() -> None:
-        response = signed_paystack_webhook(client, payload)
+        # A TestClient is not thread safe, and a request torn down mid-flight leaves
+        # the transaction it was writing open with the event row locked behind it, so
+        # each delivery drives the app through its own client.
+        with TestClient(app) as own_client:
+            response = signed_paystack_webhook(own_client, payload)
         with lock:
             results.append(response)
 

@@ -8,8 +8,10 @@ from __future__ import annotations
 import threading
 
 import sqlalchemy as sa
+from fastapi.testclient import TestClient
 
 from app.db.session import get_session_factory
+from app.main import app
 from app.models.cycle import PayCycle
 from app.models.enums import EntryDirection, LedgerAccountKind, TransactionKind
 from app.models.ledger import LedgerTransaction
@@ -43,7 +45,15 @@ def test_the_same_webhook_delivered_twice_at_once_creates_one_cycle(
     account = client.post("/api/v1/collection-account", headers=bvn_user).json()
     payload = charge_payload(account["account_number"], 2_000_000, "race-ref-1")
 
-    results, errors = _in_threads(lambda _: signed_paystack_webhook(client, payload))
+    # A TestClient is not thread safe: two threads sharing one can have a request
+    # torn down mid-flight, which leaves the transaction it was writing open and the
+    # event row locked behind it. Each delivery gets its own client, so the test
+    # exercises concurrent deliveries rather than concurrent use of one client.
+    def deliver(_index: int) -> dict:
+        with TestClient(app) as own_client:
+            return signed_paystack_webhook(own_client, payload)
+
+    results, errors = _in_threads(deliver)
 
     assert not errors, errors
     # One delivery does the work. The other either sees it already done (200,

@@ -14,6 +14,7 @@ Three properties matter more than speed here:
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 import zlib
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -72,10 +74,18 @@ _ADVISORY_NAMESPACE = 0x5053  # "PS"
 
 
 def _event_key(event_type: str, data: dict) -> str:
+    """The complete identity of one event, as a fixed-length digest.
+
+    The digest is taken over the whole identity rather than over a truncated prefix of
+    it. A prefix would give two different events the same key whenever their
+    identifiers share their first characters, and the key is the stored identifier of
+    the event: the second event would be recognised as a duplicate of the first and
+    never processed at all.
+    """
     identifier = data.get("id") or data.get("reference") or data.get("event_id")
     if identifier is None:
         raise ValidationError("webhook payload has no event identifier")
-    return f"{event_type}:{identifier}"[:128]
+    return hashlib.sha256(f"{event_type}:{identifier}".encode()).hexdigest()
 
 
 def store_event(
@@ -193,7 +203,30 @@ def _record_processing_failure(
         )
     event.status = WebhookStatus.FAILED
     event.error = str(error)[:300]
-    session.flush()
+    try:
+        # Recording the failure writes the same row the attempt was working on, so it
+        # can be held by a transaction this request does not own. Waiting on that
+        # forever would hold the request open for as long as the holder lives; the
+        # wait expires and the attempt is reported as retryable instead.
+        session.execute(
+            sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
+        )
+        session.flush()
+    except Exception:  # noqa: BLE001 - the failure record is best effort
+        logger.exception(
+            "could not record the failed webhook attempt for event %s",
+            event.provider_event_id,
+        )
+        session.rollback()
+        # Nothing was decided about the event: it keeps the state it had, and the
+        # provider is told to deliver it again.
+        return WebhookResult(
+            status=WebhookStatus.FAILED,
+            duplicate=False,
+            event_id=None,
+            detail={"reason": "the attempt could not be recorded"},
+            transient=True,
+        )
     return WebhookResult(
         status=WebhookStatus.FAILED,
         duplicate=False,
@@ -203,6 +236,13 @@ def _record_processing_failure(
     )
 
 
+# How long a delivery waits for the stored event row before giving up and asking the
+# provider to try again. Nothing about this wait is a business decision, so it must be
+# short: a wait that never ends is a request that never returns and a row lock held by
+# a connection nobody is using any more takes the whole event down with it.
+CLAIM_LOCK_TIMEOUT_MS = 5_000
+
+
 def _claim_stored_event(session: Session, event: WebhookEvent) -> WebhookEvent | None:
     """Re-read a stored event under its row lock, or None when it is already decided.
 
@@ -210,17 +250,36 @@ def _claim_stored_event(session: Session, event: WebhookEvent) -> WebhookEvent |
     or the retry of an attempt that failed. Reading the row again under the lock is
     what makes that decidable: two retries queue here, and the second one sees the
     state the first committed instead of working beside it.
+
+    The wait is bounded. Another delivery of the same event never gets this far
+    (the advisory lock turns it away before it touches a row), so a holder here is
+    something else: a connection left idle in a transaction, a worker that died
+    mid-request. Waiting on that forever would hold this request open for as long as
+    the abandoned transaction lives, so the wait expires and the attempt is reported
+    as a transient failure the provider can retry.
     """
+    session.execute(
+        sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
+    )
     locked = session.scalar(
         sa.select(WebhookEvent).where(WebhookEvent.id == event.id).with_for_update()
     )
+    # Back to the session's default for the rest of the work: the timeout above is
+    # for the claim only.
+    session.execute(sa.text("SET LOCAL lock_timeout = 0"))
     if locked is None or locked.status in TERMINAL_EVENT_STATUSES:
         return None
     return locked
 
 
 def _event_lock_key(key: str) -> int:
-    """A stable signed 32-bit key for the advisory lock of one event."""
+    """A stable signed 32-bit key for the advisory lock of one event.
+
+    The advisory lock takes a 32-bit key, so two distinct events can share one. That
+    is harmless: events that collide take their turns instead of running at the same
+    time, and neither is mistaken for the other, because the stored identity rather
+    than this key is what decides whether an event has been seen.
+    """
     value = zlib.crc32(key.encode("utf-8"))
     return value - 2**32 if value >= 2**31 else value
 
@@ -239,29 +298,86 @@ def _one_processor_per_event(key: str):
     could be released on a different connection than the one holding it, which leaks
     the lock and blocks every later delivery of the same event. Holding the
     connection here for exactly as long as the lock is needed removes that doubt.
-    PostgreSQL releases the lock too if the process or the connection dies.
+
+    Yields True when this delivery owns the event, False when another delivery owns
+    it, and None when ownership could not be established at all, because the database
+    refused or dropped the connection. None is not a decision about the event: the
+    caller reports it as a transient failure so the provider delivers it again.
     """
     key_int = _event_lock_key(key)
     params = {"namespace": _ADVISORY_NAMESPACE, "key": key_int}
-    connection = get_engine().connect()
+    connection: Connection | None = None
     acquired = False
+    # Whether the lock statement was ever sent, and whether an answer came back.
+    # They differ in one case that matters: the server can take the lock and the
+    # client can lose the connection before reading the answer. ``acquired`` is false
+    # there, but the session may well hold the lock, so the connection must not go
+    # back to the pool as if nothing had happened.
+    attempted = False
+    confirmed = False
     try:
-        acquired = bool(
-            connection.execute(
-                sa.text("SELECT pg_try_advisory_lock(:namespace, :key)"), params
-            ).scalar()
-        )
+        try:
+            connection = get_engine().connect()
+            attempted = True
+            acquired = bool(
+                connection.execute(
+                    sa.text("SELECT pg_try_advisory_lock(:namespace, :key)"), params
+                ).scalar()
+            )
+            confirmed = True
+        except Exception:  # noqa: BLE001 - reported to the caller as transient
+            logger.exception(
+                "could not take the advisory lock for webhook event %s", key
+            )
+            yield None
+            return
         yield acquired
     finally:
-        try:
-            if acquired:
-                connection.execute(
-                    sa.text("SELECT pg_advisory_unlock(:namespace, :key)"), params
-                )
-        except Exception:  # noqa: BLE001 - the connection is going away anyway
-            logger.warning("could not release the advisory lock for webhook event %s", key)
-        finally:
-            connection.close()
+        if connection is not None:
+            if not attempted:
+                # The statement was never sent, so the session cannot hold the lock.
+                connection.close()
+            else:
+                released = False
+                if confirmed and acquired:
+                    try:
+                        released = bool(
+                            connection.execute(
+                                sa.text("SELECT pg_advisory_unlock(:namespace, :key)"),
+                                params,
+                            ).scalar()
+                        )
+                        if not released:
+                            logger.warning(
+                                "PostgreSQL did not report the advisory lock for "
+                                "webhook event %s as released",
+                                key,
+                            )
+                    except Exception:  # noqa: BLE001 - the session is discarded
+                        logger.exception(
+                            "could not release the advisory lock for webhook event %s",
+                            key,
+                        )
+                        released = False
+                elif confirmed and not acquired:
+                    # The server answered: this session does not hold the lock.
+                    released = True
+                else:
+                    # The statement was sent and no answer came back, so whether this
+                    # session holds the lock is unknown. It is discarded rather than
+                    # risk handing a locked session to the next caller.
+                    logger.warning(
+                        "the advisory lock outcome for webhook event %s is unknown; "
+                        "discarding the session that may hold it",
+                        key,
+                    )
+                if not released:
+                    # An advisory lock belongs to the session, not to the transaction
+                    # or the Python object, so close() alone hands a locked session
+                    # back to the pool. invalidate() ends the session, and PostgreSQL
+                    # drops every lock it held.
+                    connection.invalidate()
+                connection.close()
 
 
 def handle_paystack(session: Session, payload: dict) -> WebhookResult:
@@ -276,31 +392,22 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
             detail={"reason": f"unsupported event type: {event_type}"},
         )
 
-    event, created = store_event(
-        session,
-        provider=PAYSTACK,
-        event_type=event_type,
-        payload=payload,
-        signature_verified=True,
-    )
-    if not created:
-        # Stored already. Finished work stays finished; an attempt that failed is
-        # picked up again, which is how a delivery Paystack retries after a transient
-        # failure gets its work done instead of being turned away as a duplicate.
-        stored = _claim_stored_event(session, event)
-        if stored is None:
+    # The lock is taken on the event's identity, which the payload already fixes, and
+    # before any row of that event is touched. Taken after the store it could not do
+    # its job: by then a duplicate delivery is already queued behind the first one's
+    # row lock, waiting on a transaction it has no influence over.
+    with _one_processor_per_event(_event_key(event_type, data)) as mine:
+        if mine is None:
+            # Ownership could not be established, so nothing is known about this
+            # event and nothing may be decided about it. The provider has to deliver
+            # it again.
             return WebhookResult(
-                status=WebhookStatus.IGNORED,
-                duplicate=True,
-                event_id=event.id,
-                detail={
-                    "reason": "event already processed",
-                    "event": event.provider_event_id,
-                },
+                status=WebhookStatus.FAILED,
+                duplicate=False,
+                event_id=None,
+                detail={"reason": "the event lock could not be taken"},
+                transient=True,
             )
-        event = stored
-
-    with _one_processor_per_event(event.provider_event_id) as mine:
         if not mine:
             # Another delivery of this same event is working right now. Nothing has
             # been written, so the provider must ask again rather than be told the
@@ -308,12 +415,40 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
             return WebhookResult(
                 status=WebhookStatus.FAILED,
                 duplicate=True,
-                event_id=event.id,
+                event_id=None,
                 detail={"reason": "another delivery is processing this event"},
                 transient=True,
             )
 
         try:
+            # Storing and claiming are part of the attempt: a row that cannot be
+            # claimed within the bound is an attempt that did not finish, not a
+            # decision about the event.
+            event, created = store_event(
+                session,
+                provider=PAYSTACK,
+                event_type=event_type,
+                payload=payload,
+                signature_verified=True,
+            )
+            if not created:
+                # Stored already. Finished work stays finished; an attempt that failed
+                # is picked up again, which is how a delivery Paystack retries after a
+                # transient failure gets its work done instead of being turned away as
+                # a duplicate.
+                stored = _claim_stored_event(session, event)
+                if stored is None:
+                    return WebhookResult(
+                        status=WebhookStatus.IGNORED,
+                        duplicate=True,
+                        event_id=event.id,
+                        detail={
+                            "reason": "event already processed",
+                            "event": event.provider_event_id,
+                        },
+                    )
+                event = stored
+
             if event_type == "charge.success":
                 detail = _handle_charge(session, data)
             else:
