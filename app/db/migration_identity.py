@@ -19,6 +19,8 @@ import uuid
 import sqlalchemy as sa
 from sqlalchemy import pool
 
+from app.db.urls import to_psycopg3
+
 logger = logging.getLogger(__name__)
 
 # Short and bounded: a boot that cannot read one row in a few seconds has a problem
@@ -36,7 +38,7 @@ def read_token(url: str, *, label: str) -> uuid.UUID:
     pool: the migration side and the serving side must stay separate.
     """
     engine = sa.create_engine(
-        url,
+        to_psycopg3(url),
         poolclass=pool.NullPool,
         connect_args={"connect_timeout": CONNECT_TIMEOUT_S},
     )

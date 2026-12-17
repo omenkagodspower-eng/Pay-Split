@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.db.urls import to_psycopg3
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -102,6 +104,21 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     cors_origins: list[str] = Field(default_factory=list)
+
+    @field_validator("database_url", "migration_database_url", mode="before")
+    @classmethod
+    def _use_the_psycopg3_dialect(cls, value: object) -> object:
+        """Route every PostgreSQL URL to Psycopg 3, the driver this project installs.
+
+        A bare ``postgresql://`` URL is read by SQLAlchemy as psycopg2, which is not
+        a dependency here. Neon issues exactly that scheme, so an un-normalised URL
+        from the dashboard crashed the boot. Normalising here means the application
+        engine, the readiness probe, the migration engine and the identity check all
+        inherit the same dialect without each one remembering to ask.
+        """
+        if isinstance(value, str):
+            return to_psycopg3(value)
+        return value
 
     @field_validator("database_url")
     @classmethod
