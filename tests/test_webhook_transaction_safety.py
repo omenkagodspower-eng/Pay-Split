@@ -13,8 +13,10 @@ mode is PostgreSQL's transaction-abort semantics and a mock cannot reproduce it.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
+from unittest.mock import patch
 
 import sqlalchemy as sa
 
@@ -24,7 +26,7 @@ from app.models.enums import TransferStatus, WebhookStatus
 from app.models.ledger import LedgerTransaction
 from app.models.ops import WebhookEvent
 from app.services import webhook_service
-from tests.conftest import signed_paystack_webhook
+from tests.conftest import charge_payload, signed_paystack_webhook
 from tests.test_money_concurrency import _account, _failed_once_transfer, _rule
 
 ABORTED = "current transaction is aborted"
@@ -178,6 +180,59 @@ def test_a_deadlock_in_processing_keeps_the_original_error(
     assert _ledger_count(session) == ledger_before
     cycle = session.get(PayCycle, cycle_id)
     assert cycle is not None
+
+
+def test_a_failure_to_store_the_event_keeps_the_original_error(
+    client, bvn_user, session, caplog
+):
+    """A store that fails before an event exists must not fail in the handler too.
+
+    ``store_event`` runs inside the attempt, so it can raise before there is an event
+    to read an identity from. The handler used to read ``event.provider_event_id``
+    there, which raised UnboundLocalError and replaced the database error with a
+    failure of the logging itself. The original error has to survive, both in the log
+    and on the event the attempt records.
+    """
+    account = _account(client, bvn_user)
+    payload = charge_payload(account["account_number"], 2_000_000, "store-fails-1")
+    key = webhook_service._event_key("charge.success", payload["data"])
+    real_store = webhook_service.store_event
+    calls = {"count": 0}
+
+    def store_that_fails_once(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise transient_failure()
+        return real_store(*args, **kwargs)
+
+    with patch.object(webhook_service, "store_event", store_that_fails_once):
+        with caplog.at_level(logging.ERROR):
+            response = signed_paystack_webhook(client, payload)
+
+    # The attempt failed, and the handler then stored the event to record the failure.
+    assert calls["count"] == 2, calls
+    assert response["status_code"] == 503, response
+    assert response["json"]["outcome"] == WebhookStatus.FAILED.value, response
+
+    failures = [
+        record
+        for record in caplog.records
+        if "failed to process event" in record.getMessage()
+    ]
+    assert failures, [record.getMessage() for record in caplog.records]
+    # The identity comes from the payload, because there is no event to read it from.
+    assert key in failures[0].getMessage(), failures[0].getMessage()
+    assert failures[0].exc_info is not None, "the original error was not logged"
+    assert failures[0].exc_info[0] is sa.exc.OperationalError, failures[0].exc_info[0]
+    assert "UnboundLocalError" not in repr(failures[0].exc_info)
+
+    session.expire_all()
+    event = session.scalar(
+        sa.select(WebhookEvent).where(WebhookEvent.provider_event_id == key)
+    )
+    assert event is not None, "the failed attempt was not recorded"
+    assert event.status is WebhookStatus.FAILED, event.status
+    assert "serialize" in (event.error or ""), event.error
 
 
 def test_a_database_error_in_processing_is_recorded_not_masked(

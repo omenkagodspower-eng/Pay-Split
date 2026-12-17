@@ -392,11 +392,15 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
             detail={"reason": f"unsupported event type: {event_type}"},
         )
 
-    # The lock is taken on the event's identity, which the payload already fixes, and
-    # before any row of that event is touched. Taken after the store it could not do
-    # its job: by then a duplicate delivery is already queued behind the first one's
-    # row lock, waiting on a transaction it has no influence over.
-    with _one_processor_per_event(_event_key(event_type, data)) as mine:
+    # The identity the payload fixes, used for the lock and for the failure log: an
+    # attempt can fail before an event row exists to read the identity from.
+    key = _event_key(event_type, data)
+
+    # The lock is taken on that identity, and before any row of the event is touched.
+    # Taken after the store it could not do its job: by then a duplicate delivery is
+    # already queued behind the first one's row lock, waiting on a transaction it has
+    # no influence over.
+    with _one_processor_per_event(key) as mine:
         if mine is None:
             # Ownership could not be established, so nothing is known about this
             # event and nothing may be decided about it. The provider has to deliver
@@ -420,6 +424,9 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
                 transient=True,
             )
 
+        # Assigned by the store below. It stays None when the store itself fails, which
+        # is why the handler must not read the event's identity from it.
+        event: WebhookEvent | None = None
         try:
             # Storing and claiming are part of the attempt: a row that cannot be
             # claimed within the bound is an attempt that did not finish, not a
@@ -459,7 +466,7 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
             logger.exception(
                 "paystack webhook %s failed to process event %s",
                 event_type,
-                event.provider_event_id,
+                getattr(event, "provider_event_id", key),
             )
             return _record_processing_failure(
                 session,
