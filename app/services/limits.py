@@ -67,7 +67,13 @@ def get_limits(session: Session, tier: KycTier) -> LimitsConfig:
 
 
 def disbursed_today(session: Session, user_id) -> int:
-    """Sum of transfers created in the last 24 hours that were not failures."""
+    """Sum of transfers created in the last 24 hours that were not failures.
+
+    A transfer parked for reconciliation counts, because its money may well have
+    left. Counting it is the conservative direction: if it turns out nothing
+    moved, the limit was briefly stricter than necessary, which is recoverable,
+    where an over-limit disbursement is not.
+    """
     from app.models.cycle import Transfer
     from app.models.enums import TransferStatus
 
@@ -76,7 +82,12 @@ def disbursed_today(session: Session, user_id) -> int:
         Transfer.user_id == user_id,
         Transfer.created_at >= since,
         Transfer.status.in_(
-            [TransferStatus.PENDING, TransferStatus.PROCESSING, TransferStatus.SUCCESS]
+            [
+                TransferStatus.PENDING,
+                TransferStatus.PROCESSING,
+                TransferStatus.SUCCESS,
+                TransferStatus.RECONCILIATION_REQUIRED,
+            ]
         ),
     )
     return int(session.scalar(stmt) or 0)

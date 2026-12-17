@@ -96,6 +96,9 @@ class TransferStatus(StrEnum):
     SUCCESS = "success"
     FAILED = "failed"
     REVERSED = "reversed"
+    # A provider answer contradicts the ledger and the funds position could not be
+    # established. Nothing moves automatically from here; a human decides.
+    RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
 class WebhookStatus(StrEnum):

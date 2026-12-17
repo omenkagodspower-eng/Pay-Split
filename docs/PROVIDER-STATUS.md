@@ -19,6 +19,12 @@ statements, and only the second one is worth anything before a launch.
 | Dojah | BVN, NIN, liveness | **2** | `tests/test_provider_adapters.py`, `tests/test_kyc.py` |
 | Resend | Transactional email | **2** | `tests/test_provider_adapters.py`, `tests/test_scheduler.py` (outbox delivery and failure) |
 
+The Paystack adapter briefly gained an `available_balance()` call (`GET /balance`) to check
+whether a late success was still funded. Review rejected the idea and the method was
+removed: Paystack reports a merchant-wide balance, not a balance per dedicated account, so
+it cannot prove that a specific customer's collection account holds the money. Nothing in
+the code now depends on a provider-reported balance.
+
 **No level 3 or 4 claim is made for any provider.** No request has been sent to
 Paystack, Dojah or Resend from this repository, because no sandbox key exists here and
 creating one requires the owner's identity and business details.
@@ -30,8 +36,10 @@ Proves:
 * the request path, method, headers and body shape match the provider's documentation
   (bearer token for Paystack, raw secret in `Authorization` for Dojah, kobo amounts);
 * response mapping, including the cases that matter: `pending` and `otp` are not
-  success, `5xx` and timeouts are `unknown` not `failed`, `404` on verification means
-  the transfer does not exist;
+  success, `5xx` and timeouts are `unknown` not `failed`, and a verification `404` whose
+  body names the transfer (`{"status": false, "message": "Transfer not found"}`) means
+  the transfer does not exist. Every other rejection (400, 401, 403, 429, a bare `404`)
+  is inconclusive and is propagated, never reported as a failed transfer;
 * signature verification, including rejecting a re-serialised body and an uppercase
   digest.
 
@@ -40,6 +48,34 @@ Does not prove:
 * that the sandbox accepts the payloads, or that field names still match the live API;
 * that a real transfer settles, or what Paystack's real failure callbacks look like;
 * anything about liveness widget behaviour in Dojah's sandbox.
+
+## What the Paystack sandbox can verify without moving real money
+
+Sandbox transfers are funded by test balance, not customer money, but no key exists in
+this repository, so **none of the following has been run**. They are listed so the first
+session with a test key has a checklist, and so nothing below is later claimed as done.
+
+Verifiable with a test secret key, no payout required:
+
+* `GET /balance` — the account answers and the key is accepted;
+* `GET /bank` and `POST /bank/resolve` — account resolution, no money moves;
+* `POST /transferrecipient` — creates a recipient and returns a `recipient_code`;
+* `GET /transfer/verify/:reference` — returns `404`-style "not found" for an unknown
+  reference, which is the answer the retry path depends on;
+* webhook signature: an HMAC-SHA512 of the raw body with the test secret, including the
+  re-serialised-body case the adapter already rejects;
+* the duplicate-reference rejection: send the same reference twice and capture the exact
+  body and status, which is the only way to confirm the message the adapter matches on.
+
+Requires a payout to observe, so it stays untested until the owner authorises a sandbox
+transfer:
+
+* a transfer that settles, and the shape of `transfer.success`;
+* a transfer that fails, and `transfer.failed`;
+* whether a sandbox transfer can be reversed at all, and what `transfer.reversed` carries.
+
+Deliberately not attempted here: any transfer against a live key. Real-money movement is
+outside what this round authorises, and a sandbox result would not license it anyway.
 
 ## What is needed to reach level 3
 

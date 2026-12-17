@@ -37,6 +37,12 @@ def _start_database() -> str:
 
 DATABASE_URL = _start_database()
 INTERNAL_JOB_SECRET = "test-internal-job-secret"
+# Two reconciliation operators with distinct tokens, so a test can prove the
+# identity comes from the credential and not from the request body.
+RECONCILIATION_OPERATOR = "lead-engineer"
+RECONCILIATION_OPERATOR_TOKEN = "test-reconciliation-token-lead-engineer"
+SECOND_OPERATOR = "ceo"
+SECOND_OPERATOR_TOKEN = "test-reconciliation-token-ceo"
 os.environ.update(
     {
         "APP_ENV": "test",
@@ -46,6 +52,10 @@ os.environ.update(
         "ACCESS_TOKEN_MINUTES": "15",
         "REFRESH_TOKEN_DAYS": "30",
         "INTERNAL_JOB_SECRET": INTERNAL_JOB_SECRET,
+        "RECONCILIATION_OPERATORS": (
+            f"{RECONCILIATION_OPERATOR}:{RECONCILIATION_OPERATOR_TOKEN},"
+            f"{SECOND_OPERATOR}:{SECOND_OPERATOR_TOKEN}"
+        ),
         "RATE_LIMIT_ENABLED": "false",
     }
 )
