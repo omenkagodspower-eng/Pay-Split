@@ -45,6 +45,11 @@ def reset_engine() -> None:
         _engine.dispose()
     _engine = None
     _SessionLocal = None
+    # The readiness probe has an engine of its own, built from the same URL, so it has
+    # to be dropped here too or a test would inherit one bound to the old database.
+    from app.db.probe import dispose_probe_engine
+
+    dispose_probe_engine()
 
 
 def get_db() -> Iterator[Session]:

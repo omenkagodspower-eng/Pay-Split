@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -16,6 +16,7 @@ from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.errors import DomainError
 from app.core.logging import configure_logging, get_logger
+from app.db import probe
 from app.schemas.common import ErrorResponse, HealthResponse
 
 # Documented on every operation so a client can rely on one error shape.
@@ -54,6 +55,10 @@ async def lifespan(app: FastAPI):
                                 "provider_mode": settings.provider_mode}},
     )
     yield
+
+    # The probe engine holds no pooled connections, so this is cheap; it exists so the
+    # lifecycle is stated rather than implied, and so a reload cannot leave one behind.
+    probe.dispose_probe_engine()
 
 
 def create_app() -> FastAPI:
@@ -156,37 +161,36 @@ def create_app() -> FastAPI:
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     def health() -> HealthResponse:
-        """Liveness plus a database round-trip.
+        """Liveness only: the process is up and its configuration loaded.
 
-        Render restarts the service when this fails, so it must fail on a broken
-        database rather than reporting healthy while every request errors.
+        This endpoint does not touch the database, and ``database`` is null rather than
+        claiming a check it did not make. Render polls this path, so it must not fail
+        for a reason a restart cannot fix: a database outage is reported by
+        ``/health/ready``, and restarting the process would not mend it.
         """
         return HealthResponse(
             status="ok",
             version=__version__,
             environment=settings.app_env,
             provider_mode=settings.provider_mode,
-            database="reachable",
+            database=None,
         )
 
     @app.get("/health/ready", response_model=HealthResponse, tags=["system"])
-    def readiness() -> HealthResponse:
-        """Readiness: the process is up *and* the database answers."""
-        from sqlalchemy import text
+    def readiness(response: Response) -> HealthResponse:
+        """Readiness: the process is up *and* the database answers.
 
-        from app.db.session import get_session_factory
-
-        session = get_session_factory()()
-        try:
-            session.execute(text("SELECT 1"))
-            database = "reachable"
-        except Exception:  # noqa: BLE001 - readiness must report, not raise
-            logger.error("readiness check failed", extra={"extra_fields": {"check": "database"}})
-            database = "unreachable"
-        finally:
-            session.close()
+        Answers 503 when it does not, because a health check that reports 200 while
+        every request fails is worse than no health check. The probe is bounded at
+        every stage it can be (see ``app/db/probe.py``); Render does not poll this
+        path, so a 503 here is a signal for an operator, not a restart instruction.
+        """
+        database = probe.database_state()
+        reachable = database == probe.REACHABLE
+        if not reachable:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return HealthResponse(
-            status="ok" if database == "reachable" else "degraded",
+            status="ok" if reachable else "degraded",
             version=__version__,
             environment=settings.app_env,
             provider_mode=settings.provider_mode,

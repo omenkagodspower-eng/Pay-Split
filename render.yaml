@@ -6,7 +6,7 @@ services:
     runtime: docker
     plan: free
     region: frankfurt
-    healthCheckPath: /health/ready
+    healthCheckPath: /health
     autoDeploy: true
     envVars:
       - key: APP_ENV
