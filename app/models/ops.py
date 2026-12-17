@@ -29,9 +29,19 @@ class WebhookEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     processed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(sa.String(300))
+    # Ownership of an in-flight delivery. Not yet read by any code: the fencing
+    # release adds that, and existing rows stay NULL, which reads as "available".
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid(), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         sa.Index("ix_webhook_events_status_created", "status", "created_at"),
+        sa.CheckConstraint(
+            "(claim_token IS NULL) = (claimed_at IS NULL)",
+            name="ck_webhook_events_claim_pair",
+        ),
     )
 
 

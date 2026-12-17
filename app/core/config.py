@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,13 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
 
     database_url: str = Field(..., description="SQLAlchemy URL for PostgreSQL")
+    migration_database_url: str | None = Field(
+        default=None,
+        description=(
+            "SQLAlchemy URL for Alembic: the direct, non-pooler endpoint. "
+            "Required in production, where a pooled URL cannot hold the lock."
+        ),
+    )
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_echo: bool = False
@@ -164,6 +172,52 @@ class Settings(BaseSettings):
                 "(at least one name:token pair)"
             )
 
+
+    @field_validator("migration_database_url")
+    @classmethod
+    def _migration_url_is_direct(cls, value: str | None) -> str | None:
+        """Refuse a migration URL that points at a transaction pooler.
+
+        Session-level advisory locks belong to a connection. A pooler in transaction
+        mode may hand the next statement a different connection, so the lock would be
+        neither held nor released where the migration believes it is, and the
+        serialisation it exists to provide would be imaginary.
+        """
+        if value is None:
+            return None
+        if "connect_timeout" in value.lower():
+            raise ValueError(
+                "MIGRATION_DATABASE_URL must not set connect_timeout; the migration "
+                "lock bounds its own wait"
+            )
+        host = (urlsplit(value).hostname or "").lower()
+        if "-pooler" in host:
+            raise ValueError(
+                "MIGRATION_DATABASE_URL must use the direct endpoint, not the "
+                f"transaction pooler ({host}); a session-level advisory lock cannot "
+                "be held through a pooler"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _production_requires_a_migration_url(self) -> Settings:
+        """Production must migrate on a direct connection, so the URL is required.
+
+        Falling back to the application URL in production would put the migration
+        lock on the pooler and quietly remove the protection, so the failure is
+        raised at startup instead.
+        """
+        if self.is_production and not self.migration_database_url:
+            raise ValueError(
+                "MIGRATION_DATABASE_URL is required when APP_ENV=production: "
+                "migrations must run on the direct endpoint, not the pooler"
+            )
+        return self
+
+    @property
+    def migration_url(self) -> str:
+        """The URL Alembic uses: direct in production, the application URL elsewhere."""
+        return self.migration_database_url or self.database_url
 
 @lru_cache
 def get_settings() -> Settings:
