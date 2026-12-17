@@ -27,7 +27,10 @@ concurrency:
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Five attempts of up to 120s plus four 15s delays is a 660s worst case.
+    # The job must outlast its own retry budget, or GitHub kills the run before
+    # curl reports what happened.
+    timeout-minutes: 15
     steps:
       - name: Run one scheduler tick
         env:

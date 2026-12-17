@@ -86,6 +86,41 @@ def test_test_environment_falls_back_to_the_application_url():
     assert settings.migration_url == settings.database_url
 
 
+def test_a_pooled_application_url_is_refused_without_a_migration_url():
+    """Non-production is not exempt: a pooled fallback breaks the session lock."""
+    settings = _settings(
+        app_env="development",
+        migration_database_url=None,
+        database_url="postgresql+psycopg://user:pw@ep-cool-123-pooler.eu.aws.neon.tech/db",
+    )
+    with pytest.raises(RuntimeError) as raised:
+        _ = settings.migration_url
+    message = str(raised.value)
+    assert "MIGRATION_DATABASE_URL is required" in message
+    assert "pooler" in message.lower()
+
+
+def test_a_pooled_application_url_is_accepted_when_a_direct_migration_url_is_set():
+    direct = "postgresql+psycopg://user:pw@ep-cool-123.eu.aws.neon.tech/db"
+    settings = _settings(
+        app_env="development",
+        migration_database_url=direct,
+        database_url="postgresql+psycopg://user:pw@ep-cool-123-pooler.eu.aws.neon.tech/db",
+    )
+    assert settings.migration_url == direct
+
+
+def test_the_pooled_fallback_check_does_not_leak_credentials():
+    settings = _settings(
+        app_env="test",
+        migration_database_url=None,
+        database_url="postgresql+psycopg://secret_user:secret_pw@ep-cool-1-pooler.neon.tech/db",
+    )
+    with pytest.raises(RuntimeError) as raised:
+        _ = settings.migration_url
+    assert "secret_pw" not in str(raised.value)
+
+
 def test_a_migration_url_may_not_carry_a_connect_timeout():
     with pytest.raises(ValidationError):
         _settings(

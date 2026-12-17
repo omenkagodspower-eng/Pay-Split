@@ -216,8 +216,26 @@ class Settings(BaseSettings):
 
     @property
     def migration_url(self) -> str:
-        """The URL Alembic uses: direct in production, the application URL elsewhere."""
-        return self.migration_database_url or self.database_url
+        """The URL Alembic uses: always the direct endpoint, never a pooler.
+
+        Outside production the application URL is an acceptable fallback, because a
+        local database has nothing pooled in front of it. A pooled fallback is refused
+        in every environment: the session-level advisory lock would be taken on one
+        server connection and released on another, so two concurrent runs would each
+        believe they were the only one migrating.
+        """
+        if self.migration_database_url:
+            return self.migration_database_url
+        host = (urlsplit(self.database_url).hostname or "").lower()
+        if "-pooler" in host:
+            raise RuntimeError(
+                "MIGRATION_DATABASE_URL is required when DATABASE_URL uses a "
+                f"transaction pooler ({host}): a session-level advisory lock cannot be "
+                "held through a pooler. Point MIGRATION_DATABASE_URL at the direct "
+                "host for the same database."
+            )
+        return self.database_url
+
 
 @lru_cache
 def get_settings() -> Settings:

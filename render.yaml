@@ -21,6 +21,10 @@ services:
         generateValue: true  # Render generates a strong secret
       - key: PROVIDER_MODE
         value: fake          # switch to live once the sandbox keys are in place
+      # Provider keys are NOT needed while PROVIDER_MODE=fake. Leave them blank
+      # for staging and do not paste live or sandbox keys here: fake mode is a
+      # deterministic in-process simulator that makes no network calls, and a key
+      # in the environment is how a live provider gets switched on by accident.
       - key: PAYSTACK_SECRET_KEY
         sync: false
       - key: PAYSTACK_WEBHOOK_SECRET

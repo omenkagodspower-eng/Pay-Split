@@ -12,6 +12,7 @@ shim that records its arguments.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -115,10 +116,24 @@ def test_the_schedule_and_concurrency_are_configured():
     assert schedule == [{"cron": "*/10 * * * *"}]
     assert document["concurrency"]["group"] == "scheduler-tick"
     assert document["concurrency"]["cancel-in-progress"] is False
-    assert document["jobs"]["tick"]["timeout-minutes"] == 5
+    assert document["jobs"]["tick"]["timeout-minutes"] == 15
 
 
 def test_the_workflow_reads_the_two_documented_secrets():
     env = _step()["env"]
     assert env["BASE_URL"] == "${{ secrets.PAYSPLIT_BASE_URL }}"
     assert env["INTERNAL_JOB_SECRET"] == "${{ secrets.INTERNAL_JOB_SECRET }}"
+
+
+def test_the_job_timeout_covers_the_retry_budget():
+    """A job that dies before curl finishes reports nothing useful."""
+    script = _step()["run"]
+    retries = int(re.search(r"--retry (\d+)", script).group(1))
+    delay = int(re.search(r"--retry-delay (\d+)", script).group(1))
+    per_attempt = int(re.search(r"--max-time (\d+)", script).group(1))
+    attempts = retries + 1
+    worst_case = attempts * per_attempt + retries * delay
+    job_seconds = _workflow()["jobs"]["tick"]["timeout-minutes"] * 60
+    assert (
+        job_seconds > worst_case
+    ), f"job timeout {job_seconds}s does not exceed the {worst_case}s retry budget"
