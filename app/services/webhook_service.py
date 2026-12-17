@@ -172,20 +172,29 @@ def _record_processing_failure(
     error: Exception,
     transient: bool,
 ) -> WebhookResult:
-    """Record a failed attempt in a transaction that can still be written to.
+    """Record a failed attempt without overwriting a decision someone else made.
 
     A database error — a deadlock, a serialisation failure, a constraint — aborts the
     whole transaction, and PostgreSQL then refuses every later statement with "current
-    transaction is aborted". Flushing the failure record in that state raised that
-    error instead of writing it, so the cause was replaced by its own consequence and
-    nothing was stored at all.
+    transaction is aborted". The session is rolled back first, the event is stored
+    again because the rollback removed the row the failed attempt had inserted, and
+    the failure is written in a fresh transaction.
 
-    The session is rolled back first. That discards the partial work of the attempt
-    (which is the point: a failed attempt must not half-apply), and it is safe for the
-    steps this handler commits deliberately — an inflow is committed before the split
-    is attempted, so the money stays in. The event is then stored again, because the
-    rollback removed the row the failed attempt had inserted, and the failure is
-    written in a fresh transaction.
+    The failure is written by one conditional UPDATE, never by reading the status and
+    then writing it. The row decides, under its own lock, and the write lands only
+    while the event is not terminal: ``processed`` and ``ignored`` are decisions, and
+    a failing delivery has no standing to overturn either.
+
+    What this does **not** provide is ownership fencing. A delivery that lost its
+    event to another delivery cannot be detected with the current schema: there is no
+    per-delivery token on the row, and a timestamp is not a token. Fencing that is a
+    separate, migration-backed change that adds a ``claim_token`` column; until it
+    lands, this write protects terminal decisions, not ownership of the event.
+
+    Both the update and the read that explains a refusal are inside the same guard.
+    If either fails, nothing is known about the event, so the attempt is reported as
+    transient and the provider delivers again, rather than a database error escaping
+    a path whose whole job is to record a failure.
     """
     session.rollback()
     event, _created = store_event(
@@ -195,23 +204,33 @@ def _record_processing_failure(
         payload=payload,
         signature_verified=True,
     )
-    if event.status is WebhookStatus.PROCESSED:
-        # A concurrent delivery of the same event finished while this one was
-        # failing. Its result stands; this attempt must not overwrite it.
-        return WebhookResult(
-            status=event.status, duplicate=True, event_id=event.id, detail={}
-        )
-    event.status = WebhookStatus.FAILED
-    event.error = str(error)[:300]
+    found = None
     try:
-        # Recording the failure writes the same row the attempt was working on, so it
-        # can be held by a transaction this request does not own. Waiting on that
-        # forever would hold the request open for as long as the holder lives; the
-        # wait expires and the attempt is reported as retryable instead.
+        # The update writes the same row the attempt was working on, so it can be
+        # held by a transaction this request does not own. Waiting on that forever
+        # would hold the request open for as long as the holder lives; the wait
+        # expires and the attempt is reported as retryable instead.
         session.execute(
             sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
         )
-        session.flush()
+        recorded = session.execute(
+            sa.update(WebhookEvent)
+            .where(
+                WebhookEvent.provider_event_id == event.provider_event_id,
+                WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
+            )
+            .values(status=WebhookStatus.FAILED, error=str(error)[:300])
+            .returning(WebhookEvent.id)
+        ).first()
+        if recorded is None:
+            # The update was refused. This read explains the refusal; it authorises
+            # nothing, and it is guarded like the write because a diagnostic that
+            # raises would replace the original cause with its own.
+            found = session.execute(
+                sa.select(WebhookEvent.id, WebhookEvent.status).where(
+                    WebhookEvent.provider_event_id == event.provider_event_id
+                )
+            ).first()
     except Exception:  # noqa: BLE001 - the failure record is best effort
         logger.exception(
             "could not record the failed webhook attempt for event %s",
@@ -227,14 +246,39 @@ def _record_processing_failure(
             detail={"reason": "the attempt could not be recorded"},
             transient=True,
         )
+
+    if recorded is not None:
+        return WebhookResult(
+            status=WebhookStatus.FAILED,
+            duplicate=False,
+            event_id=recorded.id,
+            detail={},
+            transient=transient,
+        )
+    if found is None:
+        # The row is gone: the rollback removed it and it could not be stored again.
+        # Nothing is known about the event, so it must not be decided here.
+        return WebhookResult(
+            status=WebhookStatus.FAILED,
+            duplicate=False,
+            event_id=None,
+            detail={"reason": "the event is no longer stored"},
+            transient=True,
+        )
+    if found.status in TERMINAL_EVENT_STATUSES:
+        # Another delivery finished this event while this one was failing. Its
+        # decision stands, and this attempt must not overwrite it.
+        return WebhookResult(
+            status=found.status, duplicate=True, event_id=found.id, detail={}
+        )
+    # Defensive: the row changed between the refused write and the read.
     return WebhookResult(
         status=WebhookStatus.FAILED,
         duplicate=False,
-        event_id=event.id,
-        detail={},
-        transient=transient,
+        event_id=None,
+        detail={"reason": "the event changed while the failure was being recorded"},
+        transient=True,
     )
-
 
 # How long a delivery waits for the stored event row before giving up and asking the
 # provider to try again. Nothing about this wait is a business decision, so it must be

@@ -8,6 +8,10 @@ name: scheduler
 #   PAYSPLIT_BASE_URL   e.g. https://paysplit-api.onrender.com
 #   INTERNAL_JOB_SECRET the same value configured on the service
 #
+# Both are required. A missing one fails the run on purpose: a green workflow that
+# silently skipped is how a dead scheduler goes unnoticed, which is exactly what
+# happened before this check existed.
+#
 # Nothing here prints either value: the header is built from the environment and
 # the response body is the only thing logged.
 
@@ -23,7 +27,10 @@ concurrency:
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Five attempts of up to 120s plus four 15s delays is a 660s worst case.
+    # The job must outlast its own retry budget, or GitHub kills the run before
+    # curl reports what happened.
+    timeout-minutes: 15
     steps:
       - name: Run one scheduler tick
         env:
@@ -32,8 +39,8 @@ jobs:
         run: |
           set -eu
           if [ -z "${BASE_URL:-}" ] || [ -z "${INTERNAL_JOB_SECRET:-}" ]; then
-            echo "PAYSPLIT_BASE_URL or INTERNAL_JOB_SECRET is not configured; skipping."
-            exit 0
+            echo "::error::PAYSPLIT_BASE_URL and INTERNAL_JOB_SECRET must both be set as repository secrets. Without them no tick runs, so this workflow must fail rather than report a green skip."
+            exit 1
           fi
           # --retry covers a cold free-tier instance waking up (up to ~60s).
           curl --silent --show-error --fail \
