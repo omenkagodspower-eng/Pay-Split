@@ -17,6 +17,7 @@ from sqlalchemy import engine_from_config, pool
 from alembic import context
 from app.core.config import get_settings
 from app.db import migration_lock
+from app.db.target_guard import check_targets
 from app.models import Base
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,11 @@ if config.config_file_name is not None:
 
 # The migration connection, which is the direct endpoint: a transaction pooler cannot
 # hold a session-level lock. Falls back to the application URL outside production.
+# Before anything is migrated: a migration URL that points at the wrong database
+# changes that database's schema. This runs here as well as in scripts/start.sh so a
+# hand-run alembic command cannot bypass it.
+check_targets(get_settings())
+
 config.set_main_option("sqlalchemy.url", get_settings().migration_url)
 target_metadata = Base.metadata
 
