@@ -214,7 +214,7 @@ def test_repeat_execution_is_a_no_op(client, bvn_user, session, make_beneficiary
     cycle = session.scalar(sa.select(PayCycle))
     balance_before = _wallet_balance(client, bvn_user)
 
-    report = execution_service.execute_cycle(session, cycle.id)
+    report = execution_service.execute_cycle(session, cycle.id, fence=execution_service.NO_FENCE)
     assert report.already_processed is True
 
     session.expire_all()

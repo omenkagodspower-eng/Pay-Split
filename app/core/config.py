@@ -88,6 +88,11 @@ class Settings(BaseSettings):
     reconciliation_max_backoff_seconds: int = 3600
     # A cycle claimed by a worker that never reported back is recovered after this.
     job_stale_seconds: int = 300
+
+    # How long a webhook delivery owns an event before another delivery may take it
+    # over. Long enough to outlast a slow provider call, short enough that a worker
+    # that died mid-flight does not strand the event.
+    webhook_claim_lease_seconds: int = Field(default=300, ge=30, le=3600)
     # Salary inflows larger than this are held for manual review instead of split.
     max_split_amount_minor: int = 50_000_000_00
 

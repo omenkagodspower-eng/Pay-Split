@@ -176,7 +176,7 @@ def _execute_in_new_session(cycle_id: uuid.UUID):
         try:
             # A deadlock or an indefinite wait must fail the test, not hang it.
             db.execute(sa.text("SET LOCAL lock_timeout = '5s'"))
-            report = execution_service.execute_cycle(db, cycle_id)
+            report = execution_service.execute_cycle(db, cycle_id, fence=execution_service.NO_FENCE)
             db.commit()
             return report.status
         finally:
@@ -584,7 +584,9 @@ def test_no_account_lock_is_held_while_the_provider_is_called(
     # account row can be probed here; the retry test probes both.
     probe = _LockProbe(payment_provider, str(stored.ledger_account_id), None, str(cycle))
 
-    report = execution_service.execute_cycle(session, cycle, provider=probe)
+    report = execution_service.execute_cycle(
+        session, cycle, provider=probe, fence=execution_service.NO_FENCE
+    )
 
     assert report.status is PayCycleStatus.COMPLETED, report.failure_reason
     assert probe.lock_free == [True], "the account lock was held across the provider call"
@@ -920,7 +922,7 @@ def test_execution_takes_the_cycle_then_the_transfer_then_the_account(
     stored = session.get(CollectionAccount, uuid.UUID(account["id"]))
     assert stored is not None
 
-    execution_service.execute_cycle(session, cycle_id)
+    execution_service.execute_cycle(session, cycle_id, fence=execution_service.NO_FENCE)
     session.commit()
 
     session.expire_all()
@@ -954,7 +956,7 @@ def test_execution_takes_the_cycle_then_the_transfer_then_the_account(
     monkeypatch.setattr(transfer_service, "lock_transfers_for_cycle", spy_transfers)
     monkeypatch.setattr(ledger, "lock_account", spy_account)
 
-    execution_service.execute_cycle(session, cycle_id)
+    execution_service.execute_cycle(session, cycle_id, fence=execution_service.NO_FENCE)
     session.commit()
 
     assert order[:3] == ["cycle", "transfer", "account"], order

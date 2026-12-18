@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.money import format_money
@@ -74,18 +75,36 @@ def enqueue(
     recipient: str,
     context: dict,
     subject: str | None = None,
-) -> OutboxMessage:
+    dedupe_key: str | None = None,
+) -> OutboxMessage | None:
+    """Queue one message. With ``dedupe_key``, queue it at most once.
+
+    The uniqueness is enforced by the database, not by a read-then-write: two workers
+    recovering the same cycle would both find nothing and both insert.
+    """
     rendered_subject, html = _render(template, {**context, "subject": subject})
-    message = OutboxMessage(
-        channel="email",
-        template=template,
-        recipient=recipient,
-        subject=subject or rendered_subject,
-        context={**context, "html": html},
-    )
-    session.add(message)
-    session.flush()
-    return message
+    values = {
+        "channel": "email",
+        "template": template,
+        "recipient": recipient,
+        "subject": subject or rendered_subject,
+        "context": {**context, "html": html},
+    }
+    if dedupe_key is None:
+        message = OutboxMessage(**values)
+        session.add(message)
+        session.flush()
+        return message
+
+    inserted = session.execute(
+        pg_insert(OutboxMessage)
+        .values(dedupe_key=dedupe_key, **values)
+        .on_conflict_do_nothing(index_elements=["dedupe_key"])
+        .returning(OutboxMessage.id)
+    ).first()
+    if inserted is None:
+        return None
+    return session.get(OutboxMessage, inserted.id)
 
 
 def flush_outbox(session: Session, *, limit: int = 50) -> dict[str, int]:
