@@ -103,3 +103,45 @@ def test_fake_mode_is_unchanged_by_the_guard(build, monkeypatch):
     )
     monkeypatch.setattr(registry, "get_settings", lambda: settings)
     assert type(registry.get_payment_provider()).__name__ == "FakePaymentProvider"
+
+
+def _start(monkeypatch, settings):
+    """Run the real lifespan with these settings, returning or raising."""
+    import asyncio
+
+    from app.main import app, lifespan
+
+    monkeypatch.setattr('app.main.get_settings', lambda: settings)
+
+    async def _go():
+        async with lifespan(app):
+            pass
+
+    asyncio.run(_go())
+
+
+def test_startup_fails_when_sandbox_only_meets_a_live_key(build, monkeypatch):
+    settings = build(
+        PROVIDER_MODE='live',
+        PAYSTACK_SANDBOX_ONLY='true',
+        PAYSTACK_SECRET_KEY='sk_live_abc123',
+        PAYSTACK_WEBHOOK_SECRET='whsec_x',
+        DOJAH_APP_ID='app_x',
+        DOJAH_SECRET_KEY='key_x',
+        RESEND_API_KEY='re_x',
+        INTERNAL_JOB_SECRET='internal_x',
+        RECONCILIATION_OPERATORS='ops:aaaaaaaaaaaaaaaaaaaaaaaa',
+    )
+    with pytest.raises(RuntimeError) as raised:
+        _start(monkeypatch, settings)
+    assert 'live Paystack key' in str(raised.value)
+    assert 'sk_live_abc123' not in str(raised.value)
+
+
+def test_startup_succeeds_in_fake_mode_with_sandbox_only(build, monkeypatch):
+    settings = build(
+        PROVIDER_MODE='fake',
+        PAYSTACK_SANDBOX_ONLY='true',
+        PAYSTACK_SECRET_KEY='sk_live_abc123',
+    )
+    _start(monkeypatch, settings)
