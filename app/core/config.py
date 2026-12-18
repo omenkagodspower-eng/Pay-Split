@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     paystack_secret_key: str | None = None
     paystack_webhook_secret: str | None = None
     paystack_base_url: str = "https://api.paystack.co"
+    paystack_sandbox_only: bool = False
+    """When true, refuse a live Paystack key: sandbox testing only.
+
+    Paystack serves test and live from one hostname, so the key prefix is the only
+    thing that decides whether money moves. Off by default: an existing deployment
+    that has never set it behaves exactly as before.
+    """
 
     dojah_app_id: str | None = None
     dojah_secret_key: str | None = None
@@ -166,6 +173,33 @@ class Settings(BaseSettings):
             if len(name) >= 2 and len(token) >= 24:
                 tokens[name] = token
         return tokens
+
+    def require_sandbox_paystack(self) -> None:
+        """Fail closed when sandbox-only is set and the key is not a test key.
+
+        Runs before the real Paystack adapter is constructed. Nothing here ever puts
+        the key itself into a message, so the error is safe to log.
+        """
+        if not self.paystack_sandbox_only:
+            return
+        if self.provider_mode != "live":
+            return
+        key = self.paystack_secret_key or ""
+        if not key:
+            raise RuntimeError(
+                "PAYSTACK_SANDBOX_ONLY=true requires PAYSTACK_SECRET_KEY to hold a "
+                "test key beginning with sk_test_"
+            )
+        if key.startswith("sk_live_"):
+            raise RuntimeError(
+                "PAYSTACK_SANDBOX_ONLY=true refuses a live Paystack key; a live key "
+                "moves real money. Use a key beginning with sk_test_."
+            )
+        if not key.startswith("sk_test_"):
+            raise RuntimeError(
+                "PAYSTACK_SANDBOX_ONLY=true requires a Paystack key beginning with "
+                "sk_test_; the supplied key has an unrecognised format"
+            )
 
     def require_live_providers(self) -> None:
         """Fail fast when live mode is requested without the keys it needs."""
