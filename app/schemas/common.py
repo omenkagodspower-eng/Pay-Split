@@ -24,4 +24,7 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     provider_mode: str
+    payment_provider_mode: str | None = None
+    kyc_provider_mode: str | None = None
+    email_provider_mode: str | None = None
     database: str | None = None

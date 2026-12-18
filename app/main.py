@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
     settings.require_live_providers()
     # Defence in depth with the check inside get_payment_provider(): an unsafe
     # sandbox configuration must stop the boot, not the first payment request.
-    settings.require_sandbox_paystack()
+    settings.require_sandbox_providers()
     logger.info(
         "application starting",
         extra={"extra_fields": {"environment": settings.app_env,
@@ -176,6 +176,9 @@ def create_app() -> FastAPI:
             version=__version__,
             environment=settings.app_env,
             provider_mode=settings.provider_mode,
+            payment_provider_mode=settings.effective_payment_mode,
+            kyc_provider_mode=settings.effective_kyc_mode,
+            email_provider_mode=settings.effective_email_mode,
             database=None,
         )
 
@@ -197,6 +200,9 @@ def create_app() -> FastAPI:
             version=__version__,
             environment=settings.app_env,
             provider_mode=settings.provider_mode,
+            payment_provider_mode=settings.effective_payment_mode,
+            kyc_provider_mode=settings.effective_kyc_mode,
+            email_provider_mode=settings.effective_email_mode,
             database=database,
         )
 
