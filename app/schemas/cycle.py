@@ -79,3 +79,32 @@ class TransferReconciliationIn(BaseModel):
 
     decision: Literal["restore_commitment", "leave_unresolved"]
     note: str = Field(min_length=4, max_length=500)
+
+
+class TransactionOut(BaseModel):
+    id: str
+    transaction_id: str
+    reference: str
+    description: str | None
+    kind: str
+    status: str
+    direction: str
+    amount_minor: int
+    currency: str
+    account_code: str
+    posted_at: datetime | None
+    created_at: datetime
+
+
+class TransactionPage(BaseModel):
+    items: list[TransactionOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ReceiptOut(BaseModel):
+    entry: TransactionOut
+    receipt_reference: str
+    postings: list[dict]
+    balanced: bool
