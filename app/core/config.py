@@ -22,7 +22,12 @@ class Settings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
     )
 
-    app_env: Literal["development", "test", "production"] = "development"
+    app_env: Literal["development", "test", "staging", "production"] = "development"
+    # Staging must prove which Neon endpoint it is pointed at before Alembic runs.
+    # Both are declared rather than inferred: a hostname says which endpoint it is,
+    # never which environment the operator intended it to be.
+    db_target_host: str | None = None
+    production_db_host: str | None = None
     app_name: str = "PaySplit API"
     api_v1_prefix: str = "/api/v1"
 
@@ -167,6 +172,10 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def is_staging(self) -> bool:
+        return self.app_env == "staging"
 
     @property
     def reconciliation_operator_tokens(self) -> dict[str, str]:

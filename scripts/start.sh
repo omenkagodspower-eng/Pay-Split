@@ -2,6 +2,12 @@
 # Apply migrations, then serve. Safe to run on every boot: alembic is idempotent.
 set -eu
 
+# Refuse a migration target that is not the database this process will serve. This
+# runs first because a failed identity check after migrating is too late: the wrong
+# schema has already been changed.
+echo "verifying the database target"
+python -m app.db.target_guard
+
 echo "applying database migrations"
 alembic upgrade head
 
