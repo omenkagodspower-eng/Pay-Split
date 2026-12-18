@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.core.errors import NotFound
+from app.core.errors import Conflict, NotFound
 from app.db.session import get_db
 from app.models.collection import CollectionAccount
 from app.models.cycle import PayCycle, Transfer
+from app.models.enums import EntryDirection, PayCycleStatus, TransactionKind
 from app.models.ledger import LedgerAccount, LedgerEntry, LedgerTransaction
 from app.models.user import User
 from app.schemas.cycle import (
-    ManualCycleIn,
     PayCycleOut,
     ReceiptOut,
     ReconciliationOut,
@@ -23,7 +22,7 @@ from app.schemas.cycle import (
     TransactionPage,
     TransferOut,
 )
-from app.services import collection_service, execution_service, transfer_service
+from app.services import execution_service, transfer_service
 
 router = APIRouter(tags=["pay cycles"])
 
@@ -126,41 +125,65 @@ def list_transfers(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/pay-cycles", response_model=PayCycleOut, status_code=201)
-def create_manual_cycle(
-    payload: ManualCycleIn,
-    x_idempotency_key: str = Header(alias="X-Idempotency-Key", min_length=1, max_length=100),
+def _has_posted_inflow(session: Session, cycle: PayCycle) -> bool:
+    """True when a posted salary-inflow credit backs this cycle exactly.
+
+    The endpoint never posts money. It only accepts a cycle that an inbound
+    payment already funded: a SALARY_INFLOW transaction, posted, crediting the
+    cycle's own collection ledger account, for exactly the cycle's gross amount.
+    """
+    if cycle.collection_account_id is None or cycle.gross_in_minor <= 0:
+        return False
+    account = session.get(CollectionAccount, cycle.collection_account_id)
+    if account is None or account.ledger_account_id is None:
+        return False
+    if account.user_id != cycle.user_id:
+        return False
+    entry = session.scalar(
+        sa.select(LedgerEntry.id)
+        .join(LedgerTransaction, LedgerTransaction.id == LedgerEntry.transaction_id)
+        .where(
+            LedgerEntry.account_id == account.ledger_account_id,
+            LedgerEntry.direction == EntryDirection.CREDIT,
+            LedgerEntry.amount_minor == cycle.gross_in_minor,
+            LedgerTransaction.kind == TransactionKind.SALARY_INFLOW,
+            LedgerTransaction.posted_at.is_not(None),
+        )
+    )
+    return entry is not None
+
+
+@router.post("/pay-cycles/{cycle_id}/execute", response_model=PayCycleOut)
+def execute_existing_cycle(
+    cycle_id: uuid.UUID,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> PayCycleOut:
-    """Record a manual salary run and distribute it with the existing engine.
+    """Distribute a pay cycle that a verified inbound payment already created.
 
-    Reuses ``collection_service.record_inflow``, which owns the one-cycle-per-period
-    constraint and the inflow ledger posting, and ``execution_service.execute_cycle``,
-    which is the only distribution engine. A second run in the same period, or a
-    retry with the same key, returns the existing cycle rather than a new one.
+    No amount is accepted, so this route cannot create money. The cycle must be
+    the caller's own, still pending, and backed by a posted salary-inflow credit
+    matching its collection account and gross amount. Distribution is delegated
+    to ``execution_service.execute_cycle``, preserving its claim, locking,
+    idempotency and ledger behaviour.
     """
-    account = session.scalar(
-        sa.select(CollectionAccount).where(CollectionAccount.user_id == user.id)
+    cycle = session.scalar(
+        sa.select(PayCycle).where(PayCycle.id == cycle_id, PayCycle.user_id == user.id)
     )
-    if account is None:
-        raise NotFound("no collection account is set up for this user")
+    if cycle is None:
+        raise NotFound("pay cycle not found")
 
-    result = collection_service.record_inflow(
-        session,
-        account=account,
-        amount_minor=payload.amount_minor,
-        provider_reference=f"manual:{x_idempotency_key}",
-        paid_at=datetime.now(UTC),
-    )
-    if result.created:
-        execution_service.execute_cycle(
-            session, result.cycle.id, fence=execution_service.NO_FENCE
-        )
+    if not _has_posted_inflow(session, cycle):
+        raise Conflict("pay cycle has no verified salary inflow")
 
-    cycle = session.get(PayCycle, result.cycle.id)
-    assert cycle is not None
-    return _cycle_out(session, cycle)
+    if cycle.status != PayCycleStatus.PENDING:
+        raise Conflict("pay cycle is not pending")
+
+    execution_service.execute_cycle(session, cycle.id, fence=execution_service.NO_FENCE)
+
+    refreshed = session.get(PayCycle, cycle.id)
+    assert refreshed is not None
+    return _cycle_out(session, refreshed)
 
 
 # ---------------------------------------------------------------------------

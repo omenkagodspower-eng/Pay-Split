@@ -81,12 +81,6 @@ class TransferReconciliationIn(BaseModel):
     note: str = Field(min_length=4, max_length=500)
 
 
-class ManualCycleIn(BaseModel):
-    """A manually triggered salary run, in minor units."""
-
-    amount_minor: int = Field(gt=0, le=10_000_000_000, description="gross salary in kobo")
-
-
 class TransactionOut(BaseModel):
     id: str
     transaction_id: str
