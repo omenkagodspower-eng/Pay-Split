@@ -53,6 +53,15 @@ class Settings(BaseSettings):
 
     provider_mode: Literal["fake", "live"] = "fake"
 
+    # Per-provider overrides. Unset means "inherit PROVIDER_MODE", which is what keeps
+    # every existing deployment behaving exactly as it did before these existed.
+    payment_provider_mode: Literal["fake", "live"] | None = None
+    kyc_provider_mode: Literal["fake", "live"] | None = None
+    email_provider_mode: Literal["fake", "live"] | None = None
+    # A real customer email is an external side effect. Sandbox testing must not be
+    # able to cause one by flipping the payment mode.
+    email_allow_real_send: bool = False
+
     paystack_secret_key: str | None = None
     paystack_webhook_secret: str | None = None
     paystack_base_url: str = "https://api.paystack.co"
@@ -174,6 +183,46 @@ class Settings(BaseSettings):
                 tokens[name] = token
         return tokens
 
+    @field_validator(
+        "payment_provider_mode", "kyc_provider_mode", "email_provider_mode", mode="before"
+    )
+    @classmethod
+    def _blank_override_means_inherit(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def effective_payment_mode(self) -> str:
+        return self.payment_provider_mode or self.provider_mode
+
+    @property
+    def effective_kyc_mode(self) -> str:
+        return self.kyc_provider_mode or self.provider_mode
+
+    @property
+    def effective_email_mode(self) -> str:
+        return self.email_provider_mode or self.provider_mode
+
+    def require_sandbox_providers(self) -> None:
+        """Refuse any configuration that could reach a live external system while
+        the operator believes they are testing."""
+        self.require_sandbox_paystack()
+        if not self.paystack_sandbox_only:
+            return
+        if self.effective_kyc_mode == "live":
+            host = (urlsplit(self.dojah_base_url).hostname or "").lower()
+            if host != "sandbox.dojah.io":
+                raise RuntimeError(
+                    "PAYSTACK_SANDBOX_ONLY=true requires DOJAH_BASE_URL to be "
+                    "https://sandbox.dojah.io while KYC runs live"
+                )
+        if self.effective_email_mode == "live" and not self.email_allow_real_send:
+            raise RuntimeError(
+                "PAYSTACK_SANDBOX_ONLY=true refuses live email unless "
+                "EMAIL_ALLOW_REAL_SEND=true"
+            )
+
     def require_sandbox_paystack(self) -> None:
         """Fail closed when sandbox-only is set and the key is not a test key.
 
@@ -182,7 +231,10 @@ class Settings(BaseSettings):
         """
         if not self.paystack_sandbox_only:
             return
-        if self.provider_mode != "live":
+        # The payment override decides which adapter is built, so the guard must
+        # follow it: PROVIDER_MODE=fake with PAYMENT_PROVIDER_MODE=live still selects
+        # the real Paystack adapter and still needs the key checked.
+        if self.effective_payment_mode != "live":
             return
         key = self.paystack_secret_key or ""
         if not key:

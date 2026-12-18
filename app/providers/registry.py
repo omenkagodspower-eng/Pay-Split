@@ -26,10 +26,10 @@ def _fake_email() -> FakeEmailProvider:
 
 def get_payment_provider() -> PaymentProvider:
     settings = get_settings()
-    if settings.provider_mode == "live":
+    if settings.effective_payment_mode == "live":
         # Before the real adapter exists, refuse a configuration that would move
         # real money while the operator believes they are testing.
-        settings.require_sandbox_paystack()
+        settings.require_sandbox_providers()
         from app.providers.paystack import PaystackProvider
 
         return PaystackProvider()
@@ -38,7 +38,8 @@ def get_payment_provider() -> PaymentProvider:
 
 def get_kyc_provider() -> KycProvider:
     settings = get_settings()
-    if settings.provider_mode == "live":
+    if settings.effective_kyc_mode == "live":
+        settings.require_sandbox_providers()
         from app.providers.dojah import DojahProvider
 
         return DojahProvider()
@@ -47,7 +48,8 @@ def get_kyc_provider() -> KycProvider:
 
 def get_email_provider() -> EmailProvider:
     settings = get_settings()
-    if settings.provider_mode == "live":
+    if settings.effective_email_mode == "live":
+        settings.require_sandbox_providers()
         from app.providers.resend import ResendEmailProvider
 
         return ResendEmailProvider()
