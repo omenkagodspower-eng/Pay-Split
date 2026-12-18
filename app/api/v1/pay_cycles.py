@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header
@@ -151,7 +151,7 @@ def create_manual_cycle(
         account=account,
         amount_minor=payload.amount_minor,
         provider_reference=f"manual:{x_idempotency_key}",
-        paid_at=datetime.now(timezone.utc),
+        paid_at=datetime.now(UTC),
     )
     if result.created:
         execution_service.execute_cycle(
@@ -182,7 +182,9 @@ def _value(enum_value) -> str:
     return str(getattr(enum_value, "value", enum_value))
 
 
-def _transaction_out(entry: LedgerEntry, txn: LedgerTransaction, account: LedgerAccount) -> TransactionOut:
+def _transaction_out(
+    entry: LedgerEntry, txn: LedgerTransaction, account: LedgerAccount
+) -> TransactionOut:
     return TransactionOut(
         id=str(entry.id),
         transaction_id=str(txn.id),
