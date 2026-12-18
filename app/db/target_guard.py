@@ -13,18 +13,43 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from app.core.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-#: Stripped from a pooled host to reach the endpoint it is a pooler for.
+#: Stripped from the endpoint label of a pooled host.
 _POOLER_SUFFIX = "-pooler"
+
+#: The endpoint label: ``ep-`` followed by at least one hyphen-separated segment.
+_ENDPOINT_LABEL = re.compile(r"^ep-[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+#: A Neon region, e.g. ``eu-central-1``.
+_REGION_LABEL = re.compile(r"^[a-z]{2}-[a-z]+-\d+$")
+
+#: An optional cell label, e.g. ``c-2``, between the endpoint and the region.
+_CELL_LABEL = re.compile(r"^c-\d+$")
+
+#: Every Neon host ends with this, and nothing may follow it.
+_DOMAIN_TAIL = ("aws", "neon", "tech")
+
+#: Schemes a database URL may legitimately carry.
+_POSTGRES_SCHEMES = frozenset({"postgres", "postgresql"})
 
 
 class TargetMismatch(RuntimeError):
     """The migration target and the serving target are not the same database."""
+
+
+@dataclass(frozen=True)
+class _Target:
+    """The parts of a connection URL this guard is willing to reason about."""
+
+    host: str
+    database: str
 
 
 def _fingerprint(value: str) -> str:
@@ -32,30 +57,41 @@ def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
-def _host_of(url: str, *, label: str) -> str:
-    host = (urlsplit(url).hostname or "").lower()
-    if not host:
-        raise TargetMismatch(f"{label} does not name a host")
-    return host
-
-
 def neon_endpoint(host: str) -> str | None:
     """The Neon endpoint a host belongs to, or ``None`` if it is not a Neon host.
 
-    A pooled and a direct connection to one endpoint differ only by the ``-pooler``
-    label, so both normalise to the same endpoint. This is the branch-level identity:
+    The whole hostname is validated, not just its ending: an endpoint label, an
+    optional pooler suffix on that label, an optional cell label, a region and the
+    ``aws.neon.tech`` tail, with nothing before or after. A hostname that merely
+    ends in ``.neon.tech`` is not accepted.
+
+    A pooled and a direct connection to one endpoint differ only by the pooler
+    suffix, so both normalise to the same endpoint. This is branch-level identity:
     unlike ``current_database()`` it differs between branches, and unlike
     ``pg_control_system()`` it is not inherited from the parent branch.
     """
-    if not host.endswith(".neon.tech"):
+    labels = host.split(".")
+    # ep-<label>[.c-N].<region>.aws.neon.tech is five labels at minimum.
+    if len(labels) < 5:
         return None
-    # The pooler label sits inside the first label: ep-name-123-pooler.region...
-    label = host.split(".", 1)[0]
-    if label.endswith(_POOLER_SUFFIX):
-        label = label[: -len(_POOLER_SUFFIX)]
-    if not label.startswith("ep-") or len(label) <= 3:
+    if tuple(labels[-3:]) != _DOMAIN_TAIL:
         return None
-    return label
+
+    endpoint = labels[0]
+    if endpoint.endswith(_POOLER_SUFFIX):
+        endpoint = endpoint[: -len(_POOLER_SUFFIX)]
+        # Exactly one pooler label is legal; a second one means the name was mangled.
+        if endpoint.endswith(_POOLER_SUFFIX):
+            return None
+    if not _ENDPOINT_LABEL.match(endpoint):
+        return None
+
+    middle = labels[1:-3]
+    if len(middle) == 1:
+        return endpoint if _REGION_LABEL.match(middle[0]) else None
+    if len(middle) == 2 and _CELL_LABEL.match(middle[0]):
+        return endpoint if _REGION_LABEL.match(middle[1]) else None
+    return None
 
 
 def _require_neon(host: str, *, label: str) -> str:
@@ -68,12 +104,25 @@ def _require_neon(host: str, *, label: str) -> str:
     return endpoint
 
 
-def _database_of(url: str) -> str:
-    return urlsplit(url).path.lstrip("/")
+def _parse(url: str, *, label: str) -> _Target:
+    """Validate one connection URL, reporting nothing that came from it.
 
+    ``urlsplit`` and ``port`` raise ``ValueError`` on malformed input. The exception
+    type is named and its message discarded, because a parser message can quote the
+    URL it was given.
+    """
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        parts.port  # noqa: B018 - access validates a malformed port
+    except ValueError as exc:
+        raise TargetMismatch(
+            f"{label} is not a valid URL ({type(exc).__name__})"
+        ) from None
 
-def _host(url: str) -> str:
-    return (urlsplit(url).hostname or "").lower()
+    if parts.scheme.lower().split("+", 1)[0] not in _POSTGRES_SCHEMES:
+        raise TargetMismatch(f"{label} is not a PostgreSQL connection URL")
+    return _Target(host=host, database=parts.path.lstrip("/"))
 
 
 def check_targets(settings: Settings) -> None:
@@ -85,8 +134,8 @@ def check_targets(settings: Settings) -> None:
 
     # Read through the property so the pooled-fallback refusal still applies.
     migration_url = settings.migration_url
-    app_host = _host(settings.database_url)
-    migration_host = _host(migration_url)
+    app = _parse(settings.database_url, label="DATABASE_URL")
+    migration = _parse(migration_url, label="MIGRATION_DATABASE_URL")
 
     if settings.is_staging:
         if not settings.db_target_host:
@@ -106,8 +155,8 @@ def check_targets(settings: Settings) -> None:
             )
 
         for label, host in (
-            ("DATABASE_URL", app_host),
-            ("MIGRATION_DATABASE_URL", migration_host),
+            ("DATABASE_URL", app.host),
+            ("MIGRATION_DATABASE_URL", migration.host),
         ):
             if not host:
                 raise TargetMismatch(f"{label} does not name a host")
@@ -126,8 +175,8 @@ def check_targets(settings: Settings) -> None:
         # Outside staging only a Neon target is worth guarding. A local, container or
         # temporary database has nothing pooled in front of it and nothing to confuse,
         # and production already proves agreement through the identity check.
-        app_endpoint = neon_endpoint(app_host)
-        migration_endpoint = neon_endpoint(migration_host)
+        app_endpoint = neon_endpoint(app.host)
+        migration_endpoint = neon_endpoint(migration.host)
         if app_endpoint is None and migration_endpoint is None:
             return
         if app_endpoint != migration_endpoint:
@@ -135,7 +184,7 @@ def check_targets(settings: Settings) -> None:
                 "DATABASE_URL and MIGRATION_DATABASE_URL name different Neon endpoints"
             )
 
-    if _database_of(settings.database_url) != _database_of(migration_url):
+    if app.database != migration.database:
         raise TargetMismatch(
             "DATABASE_URL and MIGRATION_DATABASE_URL name different databases"
         )
