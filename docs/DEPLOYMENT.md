@@ -249,3 +249,12 @@ first payment.
 | Health and readiness | Implemented and tested; Render polls `/health` |
 | Scheduler cron | Ready, needs two repository secrets |
 | Live deployment | **Blocked: no Render or Neon account, no sandbox keys** |
+
+### Paystack sandbox guard
+
+`PAYSTACK_SANDBOX_ONLY=true` makes startup refuse a Paystack key that does not begin
+with `sk_test_`. Paystack serves test and live from one hostname, so the key prefix is
+the only thing that decides whether money moves. With the flag on, an `sk_live_` key,
+an empty key, or an unrecognised format stops the boot with a clear error that never
+contains the key itself. The flag defaults to `false`, so an existing deployment is
+unaffected until it opts in. Leave it unset while `PROVIDER_MODE=fake`.
