@@ -212,3 +212,66 @@ def test_a_deduplicated_notification_is_queued_once(session):
     assert first is not None and second is None
     count = session.scalar(sa.select(sa.func.count()).select_from(OutboxMessage))
     assert count == 1
+
+
+def test_a_missing_token_claims_before_recording_on_an_unowned_event(session):
+    """No token still gets recorded, but only after ownership is taken."""
+    payload = {'data': {'id': 'no-token-unowned'}}
+    event, _ = store_event(
+        session,
+        provider='paystack',
+        event_type='charge.success',
+        payload=payload,
+        signature_verified=True,
+    )
+    session.commit()
+
+    result = _record_processing_failure(
+        session,
+        provider='paystack',
+        event_type='charge.success',
+        payload=payload,
+        error=ValueError('boom'),
+        transient=False,
+        token=None,
+    )
+
+    session.commit()
+    row = session.get(WebhookEvent, event.id)
+    session.refresh(row)
+    assert result.status is WebhookStatus.FAILED
+    assert row.status is WebhookStatus.FAILED
+    assert row.claim_token is None
+
+
+def test_a_missing_token_cannot_modify_an_event_owned_by_another_worker(session):
+    """The write fails closed rather than clearing a live owner claim."""
+    payload = {'data': {'id': 'no-token-owned'}}
+    event, _ = store_event(
+        session,
+        provider='paystack',
+        event_type='charge.success',
+        payload=payload,
+        signature_verified=True,
+    )
+    session.commit()
+    holder = _acquire_claim(session, event.id)
+    session.commit()
+    assert holder is not None
+
+    result = _record_processing_failure(
+        session,
+        provider='paystack',
+        event_type='charge.success',
+        payload=payload,
+        error=ValueError('boom'),
+        transient=False,
+        token=None,
+    )
+
+    session.commit()
+    row = session.get(WebhookEvent, event.id)
+    session.refresh(row)
+    assert row.status is WebhookStatus.RECEIVED
+    assert row.claim_token == holder
+    assert result.transient is True

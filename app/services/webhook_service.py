@@ -229,12 +229,18 @@ def _record_processing_failure(
         session.execute(
             sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
         )
+        if token is None:
+            # No token means ownership was never established. Claim now; if that
+            # fails, the write below matches nothing, because claim_token = NULL is
+            # never true, and the diagnostic read explains the refusal.
+            token = _acquire_claim(session, event.id)
+
         recorded = session.execute(
             sa.update(WebhookEvent)
             .where(
                 WebhookEvent.provider_event_id == event.provider_event_id,
                 WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
-                *((WebhookEvent.claim_token == token,) if token is not None else ()),
+                WebhookEvent.claim_token == token,
             )
             .values(**failure_values)
             .returning(WebhookEvent.id)
