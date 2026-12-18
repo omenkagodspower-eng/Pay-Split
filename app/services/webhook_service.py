@@ -26,6 +26,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.db_errors import is_transient_database_error
 from app.core.errors import Conflict, NotFound, ValidationError
 from app.core.logging import get_logger
@@ -71,6 +72,9 @@ TERMINAL_EVENT_STATUSES = frozenset({WebhookStatus.PROCESSED, WebhookStatus.IGNO
 
 # Namespace for the advisory lock that serialises deliveries of one event.
 _ADVISORY_NAMESPACE = 0x5053  # "PS"
+
+# Where the current delivery's fence lives for the handlers to find.
+_FENCE_KEY = "webhook_claim_fence"
 
 
 def _event_key(event_type: str, data: dict) -> str:
@@ -171,6 +175,8 @@ def _record_processing_failure(
     payload: dict,
     error: Exception,
     transient: bool,
+    token: uuid.UUID | None = None,
+    release_claim: bool | None = None,
 ) -> WebhookResult:
     """Record a failed attempt without overwriting a decision someone else made.
 
@@ -185,11 +191,9 @@ def _record_processing_failure(
     while the event is not terminal: ``processed`` and ``ignored`` are decisions, and
     a failing delivery has no standing to overturn either.
 
-    What this does **not** provide is ownership fencing. A delivery that lost its
-    event to another delivery cannot be detected with the current schema: there is no
-    per-delivery token on the row, and a timestamp is not a token. Fencing that is a
-    separate, migration-backed change that adds a ``claim_token`` column; until it
-    lands, this write protects terminal decisions, not ownership of the event.
+    The write is also conditional on the claim token, so a delivery that lost its
+    event to another delivery cannot record a failure against it: ``processed`` and
+    ``ignored`` stay protected, and so does a newer owner's work.
 
     Both the update and the read that explains a refusal are inside the same guard.
     If either fails, nothing is known about the event, so the attempt is reported as
@@ -204,6 +208,18 @@ def _record_processing_failure(
         payload=payload,
         signature_verified=True,
     )
+    # A definitive failure is the end of the attempt: nothing external is outstanding,
+    # so the claim is released by the same statement that records the failure. An
+    # ambiguous one keeps its claim, and lease expiry is what lets a retry take over.
+    failure_values: dict = {
+        "status": WebhookStatus.FAILED,
+        "error": str(error)[:300],
+    }
+    if release_claim is None:
+        release_claim = not transient
+    if release_claim:
+        failure_values["claim_token"] = None
+        failure_values["claimed_at"] = None
     found = None
     try:
         # The update writes the same row the attempt was working on, so it can be
@@ -213,13 +229,20 @@ def _record_processing_failure(
         session.execute(
             sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
         )
+        if token is None:
+            # No token means ownership was never established. Claim now; if that
+            # fails, the write below matches nothing, because claim_token = NULL is
+            # never true, and the diagnostic read explains the refusal.
+            token = _acquire_claim(session, event.id)
+
         recorded = session.execute(
             sa.update(WebhookEvent)
             .where(
                 WebhookEvent.provider_event_id == event.provider_event_id,
                 WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
+                WebhookEvent.claim_token == token,
             )
-            .values(status=WebhookStatus.FAILED, error=str(error)[:300])
+            .values(**failure_values)
             .returning(WebhookEvent.id)
         ).first()
         if recorded is None:
@@ -287,33 +310,123 @@ def _record_processing_failure(
 CLAIM_LOCK_TIMEOUT_MS = 5_000
 
 
-def _claim_stored_event(session: Session, event: WebhookEvent) -> WebhookEvent | None:
-    """Re-read a stored event under its row lock, or None when it is already decided.
+class OwnershipLost(Exception):
+    """Raised when a delivery no longer holds the claim it is acting under.
 
-    A delivery whose event is already stored is either a duplicate of finished work
-    or the retry of an attempt that failed. Reading the row again under the lock is
-    what makes that decidable: two retries queue here, and the second one sees the
-    state the first committed instead of working beside it.
-
-    The wait is bounded. Another delivery of the same event never gets this far
-    (the advisory lock turns it away before it touches a row), so a holder here is
-    something else: a connection left idle in a transaction, a worker that died
-    mid-request. Waiting on that forever would hold this request open for as long as
-    the abandoned transaction lives, so the wait expires and the attempt is reported
-    as a transient failure the provider can retry.
+    Not a business failure: the event is being handled by someone else, so this
+    attempt must stop before it performs any financial work and let the provider
+    deliver again.
     """
+
+
+def _lease_cutoff() -> sa.ColumnElement:
+    """The oldest ``claimed_at`` that still counts as owned, evaluated server-side."""
+    lease = int(get_settings().webhook_claim_lease_seconds)
+    return sa.func.clock_timestamp() - sa.text(
+        ":lease_seconds * interval '1 second'"
+    ).bindparams(lease_seconds=lease)
+
+
+def _acquire_claim(session: Session, event_id: uuid.UUID) -> uuid.UUID | None:
+    """Take ownership of an event, or return None when another delivery holds it.
+
+    One atomic UPDATE decides it, so two deliveries cannot both win. A claim older
+    than the lease is ignored, which is how a worker that died mid-flight is
+    recovered. ``clock_timestamp()`` is the real time, not the transaction's start.
+    """
+    token = uuid.uuid4()
     session.execute(
         sa.text(f"SET LOCAL lock_timeout = '{int(CLAIM_LOCK_TIMEOUT_MS)}ms'")
     )
-    locked = session.scalar(
-        sa.select(WebhookEvent).where(WebhookEvent.id == event.id).with_for_update()
-    )
-    # Back to the session's default for the rest of the work: the timeout above is
-    # for the claim only.
+    claimed = session.execute(
+        sa.update(WebhookEvent)
+        .where(
+            WebhookEvent.id == event_id,
+            WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
+            sa.or_(
+                WebhookEvent.claim_token.is_(None),
+                WebhookEvent.claimed_at < _lease_cutoff(),
+            ),
+        )
+        .values(claim_token=token, claimed_at=sa.func.clock_timestamp())
+        .returning(WebhookEvent.id)
+    ).first()
     session.execute(sa.text("SET LOCAL lock_timeout = 0"))
-    if locked is None or locked.status in TERMINAL_EVENT_STATUSES:
-        return None
-    return locked
+    return token if claimed is not None else None
+
+
+def _fence(session: Session, event_id: uuid.UUID, token: uuid.UUID) -> None:
+    """Prove this delivery still owns the event, and renew its lease.
+
+    This is the first statement of every financial transaction in the webhook flow,
+    so a worker that lost ownership cannot write money: the statement matches no row,
+    and the caller's transaction is rolled back. Renewing ``claimed_at`` here also
+    means a worker that is actively committing cannot be taken over mid-transaction.
+    """
+    if token is None:
+        raise OwnershipLost("a webhook claim token is required for financial work")
+    renewed = session.execute(
+        sa.update(WebhookEvent)
+        .where(
+            WebhookEvent.id == event_id,
+            WebhookEvent.claim_token == token,
+            WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
+        )
+        .values(claimed_at=sa.func.clock_timestamp())
+        .returning(WebhookEvent.id)
+    ).first()
+    if renewed is None:
+        raise OwnershipLost(f"webhook event {event_id} is owned by another delivery")
+
+
+def _fence_for(session: Session) -> WebhookClaimFence:
+    """The fence for this delivery, or a refusal if none was established.
+
+    Carried on ``session.info`` so the handlers keep their signatures and a caller
+    cannot pass a weaker one.
+    """
+    fence = session.info.get(_FENCE_KEY)
+    if fence is None:
+        raise OwnershipLost("no webhook claim is in scope for financial work")
+    fence.check(session)
+    return fence
+
+
+class WebhookClaimFence:
+    """The fence handed to ``execute_cycle`` when the work came from a webhook.
+
+    ``execute_cycle`` takes a fence with no default, so a caller cannot forget it.
+    The constructor refuses a null token, so the fence cannot be neutered by passing
+    one.
+    """
+
+    def __init__(self, event_id: uuid.UUID, token: uuid.UUID) -> None:
+        if token is None:
+            raise OwnershipLost("a webhook claim token is required for financial work")
+        self._event_id = event_id
+        self._token = token
+        # Set immediately before a commit that publishes financial work. A failure
+        # before that point leaves nothing outstanding, so the claim can be released
+        # and the provider's retry proceeds immediately instead of waiting a lease.
+        self.committed = False
+        # Set when the flow reaches a provider call. Only then can an external
+        # outcome still be in flight, which is the only case that keeps a claim.
+        self.external = False
+
+    def check(self, session: Session) -> None:
+        _fence(session, self._event_id, self._token)
+
+
+def _claim_stored_event(session: Session, event: WebhookEvent) -> uuid.UUID | None:
+    """Take ownership of an already stored event, or None when it is not claimable.
+
+    A delivery whose event is already stored is either a duplicate of finished work
+    or the retry of an attempt that failed. One conditional UPDATE decides which:
+    terminal rows are never claimed, and a row owned by a live lease belongs to
+    someone else. The claim is a token, not a timestamp, so a worker that lost the
+    row can prove it lost it before it writes anything.
+    """
+    return _acquire_claim(session, event.id)
 
 
 def _event_lock_key(key: str) -> int:
@@ -444,6 +557,10 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
     # Taken after the store it could not do its job: by then a duplicate delivery is
     # already queued behind the first one's row lock, waiting on a transaction it has
     # no influence over.
+    # Bound before the attempt so the failure path can report what it knew,
+    # even when the exception happened before a claim existed.
+    token: uuid.UUID | None = None
+    fence: WebhookClaimFence | None = None
     with _one_processor_per_event(key) as mine:
         if mine is None:
             # Ownership could not be established, so nothing is known about this
@@ -482,23 +599,29 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
                 payload=payload,
                 signature_verified=True,
             )
-            if not created:
-                # Stored already. Finished work stays finished; an attempt that failed
-                # is picked up again, which is how a delivery Paystack retries after a
-                # transient failure gets its work done instead of being turned away as
-                # a duplicate.
-                stored = _claim_stored_event(session, event)
-                if stored is None:
-                    return WebhookResult(
-                        status=WebhookStatus.IGNORED,
-                        duplicate=True,
-                        event_id=event.id,
-                        detail={
-                            "reason": "event already processed",
-                            "event": event.provider_event_id,
-                        },
-                    )
-                event = stored
+            # Claimed on every path, including a freshly stored event: once this
+            # transaction commits, another connection can see the row, so the work
+            # below needs a token to prove it still owns what it is writing.
+            token = _claim_stored_event(session, event)
+            if token is None:
+                # Finished work stays finished; an attempt that failed is picked up
+                # again once its lease expires, which is how a delivery Paystack
+                # retries after a transient failure gets its work done.
+                return WebhookResult(
+                    status=WebhookStatus.IGNORED,
+                    duplicate=True,
+                    event_id=event.id,
+                    detail={
+                        "reason": "event already processed",
+                        "event": event.provider_event_id,
+                    },
+                )
+            # T0: commit the claim before any financial work. Until this lands the
+            # claim lives only in this transaction, so a rollback would erase it and
+            # a failure record written afterwards could not prove ownership.
+            session.commit()
+            fence = WebhookClaimFence(event.id, token)
+            session.info[_FENCE_KEY] = fence
 
             if event_type == "charge.success":
                 detail = _handle_charge(session, data)
@@ -512,24 +635,49 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
                 event_type,
                 getattr(event, "provider_event_id", key),
             )
+            transient = is_transient_database_error(exc)
             return _record_processing_failure(
                 session,
                 provider=PAYSTACK,
                 event_type=event_type,
                 payload=payload,
                 error=exc,
-                transient=is_transient_database_error(exc),
+                transient=transient,
+                token=token,
+                # Retained only when this attempt already committed financial work:
+                # then an external outcome may still land, and the lease is what lets
+                # a retry take over. Nothing committed means nothing to protect.
+                release_claim=not getattr(fence, "external", False),
             )
 
-        event.status = (
+        terminal = (
             WebhookStatus.PROCESSED if detail.get("processed") else WebhookStatus.IGNORED
         )
-        event.processed_at = datetime.now(UTC)
-        # The reason an earlier attempt failed no longer describes the event.
-        event.error = None
-        session.flush()
+        # Conditional on the claim token: a worker that lost this event while it was
+        # working cannot overturn whatever the delivery that took over decided.
+        written = session.execute(
+            sa.update(WebhookEvent)
+            .where(
+                WebhookEvent.id == event.id,
+                WebhookEvent.claim_token == token,
+                WebhookEvent.status.notin_(TERMINAL_EVENT_STATUSES),
+            )
+            .values(
+                status=terminal,
+                processed_at=sa.func.clock_timestamp(),
+                error=None,
+            )
+            .returning(WebhookEvent.status)
+        ).first()
+        if written is None:
+            return WebhookResult(
+                status=terminal,
+                duplicate=True,
+                event_id=event.id,
+                detail={"reason": "another delivery owns this event"},
+            )
         return WebhookResult(
-            status=event.status,
+            status=terminal,
             duplicate=not created,
             event_id=event.id,
             detail=detail,
@@ -538,6 +686,8 @@ def handle_paystack(session: Session, payload: dict) -> WebhookResult:
 
 def _handle_charge(session: Session, data: dict) -> dict:
     """A salary landed in a collection account."""
+    # F1: this transaction books the inflow. Prove ownership before it writes.
+    fence = _fence_for(session)
     account = _resolve_collection_account(session, data)
     if account is None:
         return {"processed": False, "reason": "no collection account matches this payment"}
@@ -572,22 +722,27 @@ def _handle_charge(session: Session, data: dict) -> dict:
         # finish the split. Executing a cycle is idempotent, so this cannot book the
         # salary or reserve anything twice.
         cycle_id = inflow.cycle.id
+        fence.committed = True
         session.commit()
-        return _execute_after_inflow(session, cycle_id, recovered=True)
+        return _execute_after_inflow(session, cycle_id, recovered=True, fence=fence)
 
     # Commit the inflow before attempting the split: the money is in, whatever
     # happens next. Execution then runs in its own transaction, and if it fails
     # the cycle stays pending for the scheduler.
     cycle_id = inflow.cycle.id
+    fence.committed = True
     session.commit()
 
-    return _execute_after_inflow(session, cycle_id, recovered=False)
+    return _execute_after_inflow(session, cycle_id, recovered=False, fence=fence)
 
 
-def _execute_after_inflow(session: Session, cycle_id: uuid.UUID, *, recovered: bool) -> dict:
+def _execute_after_inflow(session: Session, cycle_id: uuid.UUID, *, recovered: bool, fence) -> dict:
     """Run the split for a booked inflow, in its own transaction."""
     try:
-        report = execution_service.execute_cycle(session, cycle_id)
+        # F2: the split reserves money and moves it to wallets. Ownership is proved
+        # again because the inflow commit above released the row lock.
+        fence.check(session)
+        report = execution_service.execute_cycle(session, cycle_id, fence=fence)
         session.commit()
     except Conflict:
         # Another worker owns this cycle at the moment. The salary is booked and
@@ -621,6 +776,8 @@ def _handle_transfer(session: Session, event_type: str, data: dict) -> dict:
         "transfer.failed": TransferOutcome.FAILED,
         "transfer.reversed": TransferOutcome.FAILED,
     }[event_type]
+    # F4: settling a payout moves money. Prove ownership before it writes.
+    _fence_for(session)
     try:
         transfer = transfer_service.settle_by_reference(
             session, str(reference), outcome, message=event_type

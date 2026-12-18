@@ -109,10 +109,27 @@ def recover_stale_jobs(session: Session) -> int:
 
 
 def pending_cycles(session: Session, *, limit: int = 50) -> list[PayCycle]:
+    """Cycles the tick should try to execute: new work, and work left half done.
+
+    A cycle that was claimed and then abandoned stays ``EXECUTING`` forever unless
+    something offers it again. Without this, a cycle whose worker died between
+    reserving the split and finalising it never reaches a terminal state, and a
+    wallet-only cycle has no transfer to carry it there.
+    """
+    cutoff = datetime.now(UTC) - timedelta(seconds=get_settings().job_stale_seconds)
     return list(
         session.scalars(
             sa.select(PayCycle)
-            .where(PayCycle.status == PayCycleStatus.PENDING)
+            .where(
+                sa.or_(
+                    PayCycle.status == PayCycleStatus.PENDING,
+                    sa.and_(
+                        PayCycle.status == PayCycleStatus.EXECUTING,
+                        PayCycle.execution_started_at.is_not(None),
+                        PayCycle.execution_started_at < cutoff,
+                    ),
+                )
+            )
             .order_by(PayCycle.created_at)
             .limit(limit)
         ).all()
@@ -143,7 +160,9 @@ def run_tick(session: Session, *, worker_id: str | None = None, limit: int = 50)
         if job is None:
             continue
         try:
-            report = execution_service.execute_cycle(session, cycle.id)
+            report = execution_service.execute_cycle(
+                session, cycle.id, fence=execution_service.NO_FENCE
+            )
         except Exception as exc:
             _finish(job, status="failed", error=str(exc))
             summary["cycles_failed"] += 1

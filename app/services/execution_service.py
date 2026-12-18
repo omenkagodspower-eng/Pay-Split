@@ -20,6 +20,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -48,6 +49,25 @@ from app.services import (
     split_rule_service,
     transfer_service,
 )
+
+
+class Fence(Protocol):
+    """Proof that the caller still owns the work it is about to do.
+
+    ``execute_cycle`` requires one, with no default, so a caller cannot forget it.
+    """
+
+    def check(self, session: Session) -> None: ...
+
+
+class _NoFence:
+    """The scheduler owns cycles through ``claim_cycle``, not a webhook claim."""
+
+    def check(self, session: Session) -> None:
+        return None
+
+
+NO_FENCE = _NoFence()
 
 
 @dataclass
@@ -167,6 +187,7 @@ def execute_cycle(
     session: Session,
     cycle_id: uuid.UUID,
     *,
+    fence: Fence,
     provider: PaymentProvider | None = None,
 ) -> ExecutionReport:
     """Distribute one pay cycle. Safe to call repeatedly for the same cycle."""
@@ -245,7 +266,12 @@ def execute_cycle(
     account_id = collection_service.collection_ledger_account_id(account)
     ledger.lock_account(session, account_id)
     available = ledger.account_balance(session, account_id)
-    if available < plan.allocated_minor:
+    # A cycle recovered after a partial run has already moved part of its money out of
+    # this account, so what it still needs is what it has not yet distributed. Without
+    # this a wallet-only cycle taken over after its commit would look unfunded and be
+    # failed, even though every kobo is already in the right wallet.
+    already_distributed = _distributed_minor(session, cycle)
+    if available + already_distributed < plan.allocated_minor:
         return _fail(
             session,
             cycle,
@@ -308,7 +334,20 @@ def execute_cycle(
     # reserved by then, which is what stops a second worker spending it.
     session.commit()
 
+    # F3': the commit above released every row lock, so ownership may have changed
+    # while this transaction was publishing. Prove it again before any provider call,
+    # and renew the cycle claim so a live execution is not treated as stale.
+    fence.check(session)
+    cycle.execution_started_at = datetime.now(UTC)
+    session.commit()
+
+    # From here a provider call may be made. A webhook claim that survives a failure
+    # past this point is the only one worth keeping: an external outcome may land.
     for transfer in reserved:
+        # Marked immediately before the first provider call, so a wallet-only cycle
+        # never claims that an external operation was in flight.
+        if hasattr(fence, "external"):
+            fence.external = True
         transfer = transfer_service.dispatch(session, transfer, provider=provider, cycle=cycle)
         report.transfers.append(
             {
@@ -441,6 +480,7 @@ def _finalise(
     notification_service.enqueue(
         session,
         template="split_completed",
+        dedupe_key=f"split_completed:{cycle.id}",
         recipient=user.email,
         context={
             "name": user.full_name,

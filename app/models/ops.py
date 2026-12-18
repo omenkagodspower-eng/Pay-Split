@@ -81,9 +81,14 @@ class OutboxMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     sent_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
     last_error: Mapped[str | None] = mapped_column(sa.String(300))
+    # A message that must exist at most once, such as one split completion per cycle.
+    # The unique index is what makes that true under concurrency: two workers racing
+    # to recover the same cycle cannot both enqueue it.
+    dedupe_key: Mapped[str | None] = mapped_column(sa.String(200))
 
     __table_args__ = (
         sa.Index("ix_outbox_unsent", "sent_at", "created_at"),
+        sa.Index("ux_outbox_messages_dedupe", "dedupe_key", unique=True),
     )
 
 
