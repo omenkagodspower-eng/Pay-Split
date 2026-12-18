@@ -213,6 +213,13 @@ def create_app() -> FastAPI:
         prefix=settings.api_v1_prefix,
         responses=COMMON_ERROR_RESPONSES,
     )
+
+    # Staging-only test surface. Not mounted anywhere else, so the route does not
+    # exist in production rather than merely being guarded there.
+    if settings.is_staging:
+        from app.api.v1.internal_test import router as staging_test_router
+
+        app.include_router(staging_test_router, prefix=settings.api_v1_prefix)
     return app
 
 
