@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     # able to cause one by flipping the payment mode.
     email_allow_real_send: bool = False
 
+    # Transfers are the only path that moves money out of the platform. A staging run
+    # may need the real Paystack adapter for collection (webhook signatures, account
+    # lookups) while never sending an outbound transfer. Unset inherits the payment
+    # mode, so an existing deployment behaves exactly as it did before this existed.
+    paystack_transfer_mode: Literal["fake", "live", "mock"] | None = None
+
     paystack_secret_key: str | None = None
     paystack_webhook_secret: str | None = None
     paystack_base_url: str = "https://api.paystack.co"
@@ -212,6 +218,17 @@ class Settings(BaseSettings):
     @property
     def effective_email_mode(self) -> str:
         return self.email_provider_mode or self.provider_mode
+
+    @property
+    def effective_transfer_mode(self) -> str:
+        """The adapter mode for outbound transfers only.
+
+        ``mock`` and ``fake`` both select the fake adapter, so no outbound request can
+        be made even while collection runs against the real Paystack API.
+        """
+        if self.paystack_transfer_mode in ("mock", "fake"):
+            return "fake"
+        return self.effective_payment_mode
 
     def require_sandbox_providers(self) -> None:
         """Refuse any configuration that could reach a live external system while

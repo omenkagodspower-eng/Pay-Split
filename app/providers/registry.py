@@ -36,6 +36,23 @@ def get_payment_provider() -> PaymentProvider:
     return _fake_payment()
 
 
+def get_transfer_provider() -> PaymentProvider:
+    """The adapter used for outbound transfers.
+
+    Deliberately separate from :func:`get_payment_provider` so collection can stay on
+    the real Paystack API while transfers are mocked. Under
+    ``PAYSTACK_TRANSFER_MODE=mock`` this never constructs the real adapter, so no
+    outbound transfer request can be sent.
+    """
+    settings = get_settings()
+    if settings.effective_transfer_mode == "live":
+        settings.require_sandbox_providers()
+        from app.providers.paystack import PaystackProvider
+
+        return PaystackProvider()
+    return _fake_payment()
+
+
 def get_kyc_provider() -> KycProvider:
     settings = get_settings()
     if settings.effective_kyc_mode == "live":

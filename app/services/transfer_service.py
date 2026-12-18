@@ -34,7 +34,7 @@ from app.models.enums import (
     TransferStatus,
 )
 from app.providers.base import PaymentProvider, TransferOutcome, TransferResult
-from app.providers.registry import get_payment_provider
+from app.providers.registry import get_transfer_provider
 from app.services import audit, collection_service, ledger
 
 # Namespace for deterministic provider references.
@@ -878,7 +878,7 @@ def dispatch(
     that clearly has no record of the reference (``failed`` on verify) allows the
     instruction to be sent again, and even then under the same reference.
     """
-    provider = provider or get_payment_provider()
+    provider = provider or get_transfer_provider()
     cycle = cycle or session.get(PayCycle, transfer.pay_cycle_id)
     assert cycle is not None
 
